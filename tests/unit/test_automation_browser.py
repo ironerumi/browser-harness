@@ -57,11 +57,35 @@ def test_kind_none_stops(tmp_path):
         automation_browser.apply({}, path)
 
 
-def test_missing_identity_port_stops(tmp_path):
+@pytest.mark.parametrize("name", [None, "work-check", "ai-search-check"])
+def test_sole_identity_is_the_fallback(tmp_path, name):
     path = tmp_path / "config"
-    path.write_text("kind=chrome\nwork.port=9223\n")
-    with pytest.raises(SystemExit, match="no ai-search.port"):
-        automation_browser.apply({"BU_NAME": "ai-search"}, path)
+    path.write_text("kind=chrome\npersonal.dir=/p\npersonal.port=9227\n")
+    env = {} if name is None else {"BU_NAME": name}
+    automation_browser.apply(env, path)
+    assert env["BU_CDP_URL"] == "http://127.0.0.1:9227"
+    assert env[automation_browser.SELECTED_ENDPOINT] == "http://127.0.0.1:9227"
+
+
+@pytest.mark.parametrize(
+    ("ports", "name", "missing"),
+    [
+        ("", None, "work"),
+        ("", "ai-search-check", "ai-search"),
+        ("personal.port=9227\nother.port=9228\n", None, "work"),
+        ("personal.port=9227\nother.port=9228\n", "ai-search-check", "ai-search"),
+        ("work.port=abc\npersonal.port=9227\n", None, "work"),
+        ("ai-search.port=\npersonal.port=9227\n", "ai-search-check", "ai-search"),
+    ],
+    ids=["none", "none-ai-search", "ambiguous", "ambiguous-ai-search", "malformed", "malformed-ai-search"],
+)
+def test_no_fallback_stops_naming_missing_identity(tmp_path, ports, name, missing):
+    path = tmp_path / "config"
+    path.write_text("kind=chrome\n" + ports)
+    env = {} if name is None else {"BU_NAME": name}
+    with pytest.raises(SystemExit, match=f"no {missing}.port in "):
+        automation_browser.apply(env, path)
+    assert "BU_CDP_URL" not in env
 
 
 def test_telemetry_is_off(monkeypatch):
