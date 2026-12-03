@@ -1,0 +1,4 @@
+# Per-repo no-mistakes overrides (trusted: honored from the default-branch copy only).
+# This fork runs no CI on pull requests (release.yml runs on published releases only);
+# without this the gate waits forever for checks.
+no_ci: true
