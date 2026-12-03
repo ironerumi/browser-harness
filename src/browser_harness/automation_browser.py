@@ -4,10 +4,12 @@ The machine's automation browser is declared in ~/.config/automation-browser/con
 (dotfiles scripts/setup-automation-browser.sh): one Chrome per identity, each on a
 fixed loopback port. The identity comes from BU_NAME: a name starting with
 `ai-search` attaches to the `ai-search` Chrome, any other name (or none) to `work`.
-When the config has no `<identity>.port` key for that identity but declares exactly one
-port (an all-digit `<other>.port`), that sole identity is used instead, so a machine
-with a single automation browser works under any name. A malformed port never falls
-back, and zero or several declared ports stop naming the missing identity. An explicit BU_CDP_URL / BU_CDP_WS / BU_BROWSER_ID wins, and a machine without the
+When the config has no `<identity>.port` key for that identity but declares exactly
+one port (an all-digit `<other>.port`), that sole identity is used instead, so a
+machine with a single automation browser works under any name. A present but
+malformed selected port never falls back. If the selected key is absent and zero
+or several ports are declared, execution stops naming the missing identity.
+An explicit BU_CDP_URL / BU_CDP_WS / BU_BROWSER_ID wins, and a machine without the
 config file keeps upstream's local Chrome discovery.
 """
 from __future__ import annotations
