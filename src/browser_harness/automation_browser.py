@@ -4,7 +4,10 @@ The machine's automation browser is declared in ~/.config/automation-browser/con
 (dotfiles scripts/setup-automation-browser.sh): one Chrome per identity, each on a
 fixed loopback port. The identity comes from BU_NAME: a name starting with
 `ai-search` attaches to the `ai-search` Chrome, any other name (or none) to `work`.
-An explicit BU_CDP_URL / BU_CDP_WS / BU_BROWSER_ID wins, and a machine without the
+When the config has no `<identity>.port` key for that identity but declares exactly one
+port (an all-digit `<other>.port`), that sole identity is used instead, so a machine
+with a single automation browser works under any name. A malformed port never falls
+back, and zero or several declared ports stop naming the missing identity. An explicit BU_CDP_URL / BU_CDP_WS / BU_BROWSER_ID wins, and a machine without the
 config file keeps upstream's local Chrome discovery.
 """
 from __future__ import annotations
@@ -43,9 +46,12 @@ def apply(env: MutableMapping[str, str] = os.environ, config: Path | None = None
             f"no automation browser on this machine (kind={kind or 'missing'} in {config}); "
             "run dotfiles scripts/setup-automation-browser.sh on a chrome host, or set BU_CDP_URL"
         )
-    identity = identity_for(env.get("BU_NAME") or "default")
-    port = values.get(f"{identity}.port", "")
+    key = f"{identity_for(env.get('BU_NAME') or 'default')}.port"
+    declared = [k for k, v in values.items() if k.endswith(".port") and v.isdigit()]
+    if key not in values and len(declared) == 1:
+        key = declared[0]
+    port = values.get(key, "")
     if not port.isdigit():
-        raise SystemExit(f"no {identity}.port in {config}; re-run dotfiles scripts/setup-automation-browser.sh")
+        raise SystemExit(f"no {key} in {config}; re-run dotfiles scripts/setup-automation-browser.sh")
     env["BU_CDP_URL"] = f"http://127.0.0.1:{port}"
     env[SELECTED_ENDPOINT] = env["BU_CDP_URL"]
