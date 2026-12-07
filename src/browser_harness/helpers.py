@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 from . import _ipc as ipc
 from . import paths
+from .locked_capture import locked_capture, screen_locked  # ironerumi fork
 
 
 CORE_DIR = Path(__file__).resolve().parent
@@ -340,9 +341,14 @@ def capture_screenshot(path=None, full=False, max_dim=None):
             captureBeyondViewport=full,
         )
     except _IPCResponseTimeout as e:
-        raise RuntimeError(
-            f"Page.captureScreenshot timed out after {SCREENSHOT_IPC_RESPONSE_TIMEOUT_SECONDS:g}s"
-        ) from e
+        message = f"Page.captureScreenshot timed out after {SCREENSHOT_IPC_RESPONSE_TIMEOUT_SECONDS:g}s"
+        if screen_locked():  # ironerumi fork
+            message += (
+                ": the macOS screen is locked (CGSSessionScreenIsLocked), so Chrome paints nothing."
+                " For a public, local or dev page use locked_capture(url), a disposable logged-out"
+                " --headless=new Chrome; read a logged-in page through the AX tree or js(...)"
+            )
+        raise RuntimeError(message) from e
     open(path, "wb").write(base64.b64decode(r["data"]))
     if max_dim:
         from PIL import Image
