@@ -41,10 +41,10 @@ def screen_locked() -> bool:
     return '"CGSSessionScreenIsLocked"=Yes' in out
 
 
-def locked_capture(url, path=None, mhtml_path=None, full=False, timeout=30.0, width=1280, height=800):
+def locked_capture(url, path=None, mhtml_path=None, timeout=30.0, width=1280, height=800):
     """Capture `url` in a disposable logged-out headless Chrome; works while the screen is locked.
 
-    Writes a `width`x`height` viewport PNG (the whole page with full=True) to `path`
+    Writes a `width`x`height` viewport PNG to `path`
     (and MHTML to `mhtml_path` when given) and returns
     {"png": path, "mhtml": mhtml_path}. For public, local and dev pages only: the
     browser has no cookies, so a page behind a login captures its login wall."""
@@ -69,11 +69,12 @@ def locked_capture(url, path=None, mhtml_path=None, full=False, timeout=30.0, wi
         sid = cdp.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
         cdp.call("Emulation.setDeviceMetricsOverride", sid, width=width, height=height, deviceScaleFactor=1, mobile=False)
         cdp.call("Page.enable", sid)
+        cdp.call("Page.setLifecycleEventsEnabled", sid, enabled=True)
         nav = cdp.call("Page.navigate", sid, url=url)
         if nav.get("errorText"):
             raise RuntimeError(f"locked_capture: navigating to {url} failed: {nav['errorText']}")
-        cdp.wait_event("Page.loadEventFired", sid)
-        png = cdp.call("Page.captureScreenshot", sid, format="png", captureBeyondViewport=full)["data"]
+        cdp.wait_event("Page.lifecycleEvent", sid, name="load", loaderId=nav["loaderId"])
+        png = cdp.call("Page.captureScreenshot", sid, format="png")["data"]
         Path(path).write_bytes(base64.b64decode(png))
         if mhtml_path:
             Path(mhtml_path).write_text(cdp.call("Page.captureSnapshot", sid, format="mhtml")["data"])
@@ -142,10 +143,11 @@ class _CDP:
             if "method" in m:
                 self.events.append(m)
 
-    def wait_event(self, method, session_id):
+    def wait_event(self, method, session_id, **params):
         while True:
             for m in self.events:
-                if m["method"] == method and m.get("sessionId") == session_id:
+                if (m["method"] == method and m.get("sessionId") == session_id
+                        and all(m.get("params", {}).get(k) == v for k, v in params.items())):
                     self.events.remove(m)
                     return m
             m = self._recv()

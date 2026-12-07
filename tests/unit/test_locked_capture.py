@@ -33,13 +33,18 @@ def handle(ws):
             result = {"targetId": "T"}
         elif method == "Target.attachToTarget":
             result = {"sessionId": "S"}
+        elif method == "Page.setLifecycleEventsEnabled":
+            ws.send(json.dumps({"method": "Page.loadEventFired", "params": {}, "sessionId": sid}))
+            ws.send(json.dumps({"method": "Page.lifecycleEvent", "params": {"name": "load", "loaderId": "initial"}, "sessionId": sid}))
         elif method == "Page.navigate":
             if os.environ.get("FAKE_CHROME_NAV_ERROR"):
                 result = {"frameId": "F", "errorText": os.environ["FAKE_CHROME_NAV_ERROR"]}
             else:
                 ws.send(json.dumps({"method": "Page.frameStartedLoading", "params": {}, "sessionId": sid}))
-                ws.send(json.dumps({"id": m["id"], "result": {"frameId": "F"}}))
-                ws.send(json.dumps({"method": "Page.loadEventFired", "params": {}, "sessionId": sid}))
+                ws.send(json.dumps({"method": "Page.lifecycleEvent", "params": {"name": "DOMContentLoaded", "loaderId": "requested"}, "sessionId": sid}))
+                ws.send(json.dumps({"id": m["id"], "result": {"frameId": "F", "loaderId": "requested"}}))
+                ws.send(json.dumps({"method": "Page.lifecycleEvent", "params": {"name": "load", "loaderId": "requested"}, "sessionId": "other"}))
+                ws.send(json.dumps({"method": "Page.lifecycleEvent", "params": {"name": "load", "loaderId": "requested"}, "sessionId": sid}))
                 continue
         elif method == "Page.captureScreenshot":
             result = {"data": "PNG_DATA"}
@@ -96,8 +101,37 @@ def _assert_disposed(temp_root, log):
     assert _gone(record["pid"]) and _gone(record["helper"])
 
 
-def test_captures_png_and_mhtml_then_disposes_browser(fake_chrome, tmp_path):
+def test_captures_png_and_mhtml_after_requested_load_then_disposes_browser(fake_chrome, tmp_path, monkeypatch):
     temp_root, log = fake_chrome
+    connect = lc.connect
+    requested_loaded = False
+
+    def observed_connect(*args, **kwargs):
+        ws = connect(*args, **kwargs)
+        recv, send = ws.recv, ws.send
+
+        def observed_recv(*args, **kwargs):
+            nonlocal requested_loaded
+            raw = recv(*args, **kwargs)
+            event = json.loads(raw)
+            if (event.get("method") == "Page.lifecycleEvent" and event.get("sessionId") == "S"
+                    and event.get("params") == {"name": "load", "loaderId": "requested"}):
+                requested_loaded = True
+            return raw
+
+        def observed_send(raw):
+            command = json.loads(raw)
+            if command["method"] in ("Page.captureScreenshot", "Page.captureSnapshot"):
+                assert requested_loaded
+            if command["method"] == "Page.captureScreenshot":
+                assert command["params"] == {"format": "png"}
+            return send(raw)
+
+        monkeypatch.setattr(ws, "recv", observed_recv)
+        monkeypatch.setattr(ws, "send", observed_send)
+        return ws
+
+    monkeypatch.setattr(lc, "connect", observed_connect)
     out = lc.locked_capture("http://localhost:1/", str(tmp_path / "s.png"), str(tmp_path / "s.mhtml"), timeout=20)
 
     assert out == {"png": str(tmp_path / "s.png"), "mhtml": str(tmp_path / "s.mhtml")}
