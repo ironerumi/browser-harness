@@ -203,6 +203,13 @@ Cloud profile cookie sync reference: https://github.com/browser-use/browser-harn
   The second positional argument is a session ID, not a parameters dictionary.
   When targeting an explicit session, use `session_id="..."` alongside the keywords.
 
+## Screen Locked
+
+While the macOS screen is locked, Chrome paints nothing: `capture_screenshot()` times out (its error says the screen is locked) and MHTML capture hangs the daemon. Check first with `screen_locked()`.
+
+- Public, local, or dev page: `locked_capture(url, path, mhtml_path=None)` starts a disposable logged-out `--headless=new` Chrome (the automation config's `binary=`, a temporary profile), writes the PNG (and MHTML), then closes and deletes that browser. It has no cookies, so a login-gated page captures its login wall.
+- Logged-in page: do not screenshot; read it through the AX tree (`Accessibility.getFullAXTree`) or `js(...)` until the screen is unlocked.
+
 ## Recordings and Videos
 
 Fresh installs do not record. Users can enable local background traces:
