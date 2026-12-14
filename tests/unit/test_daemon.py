@@ -845,3 +845,160 @@ def test_explicit_stale_session_is_not_redirected():
     assert d.cdp.calls == [
         ("Runtime.evaluate", {"expression": "1"}, "explicit-stale-session")
     ]
+
+
+# ---------------------------------------------------------------------------
+# Idle timeout
+# ---------------------------------------------------------------------------
+
+
+def test_idle_timeout_seconds_default(monkeypatch):
+    monkeypatch.delenv("BH_IDLE_TIMEOUT", raising=False)
+    assert daemon.idle_timeout_seconds() == daemon.DEFAULT_IDLE_TIMEOUT
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("60", 60.0),
+    ("0.25", 0.25),
+    (" 300 ", 300.0),
+])
+def test_idle_timeout_seconds_positive(monkeypatch, raw, expected):
+    monkeypatch.setenv("BH_IDLE_TIMEOUT", raw)
+    assert daemon.idle_timeout_seconds() == expected
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "-0.5", "off", "OFF", "false", "no", "none"])
+def test_idle_timeout_seconds_disabled(monkeypatch, raw):
+    monkeypatch.setenv("BH_IDLE_TIMEOUT", raw)
+    assert daemon.idle_timeout_seconds() is None
+
+
+@pytest.mark.parametrize("raw", ["not-a-number", "nan", "inf", "-inf"])
+def test_idle_timeout_seconds_invalid_falls_back_to_default(monkeypatch, raw):
+    monkeypatch.setenv("BH_IDLE_TIMEOUT", raw)
+    assert daemon.idle_timeout_seconds() == daemon.DEFAULT_IDLE_TIMEOUT
+
+
+async def _send_ipc(name, payload):
+    """Send one JSON-line request over the daemon's live IPC endpoint."""
+    def _roundtrip():
+        conn, token = daemon.ipc.connect(name, timeout=2.0)
+        try:
+            return daemon.ipc.request(conn, token, payload)
+        finally:
+            conn.close()
+    return await asyncio.to_thread(_roundtrip)
+
+
+def _setup_serve_ipc(monkeypatch, tmp_path, name="idle-test"):
+    monkeypatch.setattr(daemon, "NAME", name)
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon.ipc, "BH_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(daemon.ipc, "BH_RUNTIME_DIR_SHARED", False)
+    return name
+
+
+def test_serve_exits_on_idle_timeout_and_cleans_up(monkeypatch, tmp_path):
+    """An idle daemon shuts down cleanly, closes its dedicated tab, and removes its socket."""
+    name = _setup_serve_ipc(monkeypatch, tmp_path, "idle-exit")
+
+    async def run():
+        d = _fresh_daemon()
+        d.stop = asyncio.Event()
+        d.dedicated_target_id = "dedicated-tab-1"
+        await asyncio.wait_for(daemon.serve(d, idle_timeout=0.06), timeout=2.0)
+        return d
+
+    d = asyncio.run(run())
+    assert d.stop.is_set()
+    assert ("Target.closeTarget", {"targetId": "dedicated-tab-1"}, None) in d.cdp.calls
+    assert d.dedicated_target_id is None
+    endpoint = daemon.ipc.port_path(name) if daemon.ipc.IS_WINDOWS else daemon.ipc._sock_path(name)
+    assert not endpoint.exists()
+
+
+def test_serve_resets_idle_timeout_on_ipc_activity(monkeypatch, tmp_path):
+    """Periodic IPC calls keep the daemon alive past the initial idle deadline."""
+    name = _setup_serve_ipc(monkeypatch, tmp_path, "idle-reset")
+
+    async def run():
+        d = _fresh_daemon()
+        d.stop = asyncio.Event()
+        task = asyncio.create_task(daemon.serve(d, idle_timeout=0.14))
+        await asyncio.sleep(0.08)  # past 0.05s bind sleep, before 0.14s timeout
+        r1 = await _send_ipc(name, {"meta": "ping"})
+        await asyncio.sleep(0.08)
+        r2 = await _send_ipc(name, {"meta": "ping"})
+        # Total elapsed since start (>0.16s) exceeds idle_timeout (0.14s), yet
+        # both pings succeeded; now stay silent and confirm clean idle exit.
+        await asyncio.wait_for(task, timeout=2.0)
+        return r1, r2, d
+
+    r1, r2, d = asyncio.run(run())
+    assert r1["pong"] is True
+    assert r2["pong"] is True
+    assert d.stop.is_set()
+
+
+def test_serve_does_not_timeout_during_in_flight_request(monkeypatch, tmp_path):
+    """A slow in-flight IPC request must finish even if it runs longer than idle_timeout."""
+    name = _setup_serve_ipc(monkeypatch, tmp_path, "idle-inflight")
+
+    class _SlowCDP(_FakeCDP):
+        def __init__(self):
+            super().__init__()
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def send_raw(self, method, params=None, session_id=None):
+            self.calls.append((method, params, session_id))
+            if method == "Runtime.evaluate":
+                self.started.set()
+                await self.release.wait()
+                return {"value": "slow-ok"}
+            return {}
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _SlowCDP()
+        d.session = "sess-1"
+        d.target_id = "tab-1"
+        d.stop = asyncio.Event()
+        serve_task = asyncio.create_task(daemon.serve(d, idle_timeout=0.06))
+        await asyncio.sleep(0.07)  # let serve bind
+        req_task = asyncio.create_task(_send_ipc(name, {
+            "method": "Runtime.evaluate",
+            "params": {"expression": "1+1"},
+        }))
+        await asyncio.wait_for(d.cdp.started.wait(), timeout=2.0)
+        # Wait 3x idle_timeout while request is still in flight.
+        await asyncio.sleep(0.18)
+        assert not serve_task.done(), "daemon timed out while IPC request was still in flight"
+        d.cdp.release.set()
+        resp = await asyncio.wait_for(req_task, timeout=2.0)
+        await asyncio.wait_for(serve_task, timeout=2.0)
+        return resp, d
+
+    resp, d = asyncio.run(run())
+    assert resp == {"result": {"value": "slow-ok"}}
+    assert d.stop.is_set()
+
+
+def test_serve_disabled_idle_timeout_waits_for_shutdown(monkeypatch, tmp_path):
+    """idle_timeout=None keeps the daemon alive until an explicit shutdown request."""
+    name = _setup_serve_ipc(monkeypatch, tmp_path, "idle-disabled")
+
+    async def run():
+        d = _fresh_daemon()
+        d.stop = asyncio.Event()
+        serve_task = asyncio.create_task(daemon.serve(d, idle_timeout=None))
+        await asyncio.sleep(0.12)
+        assert not serve_task.done()
+        ping = await _send_ipc(name, {"meta": "ping"})
+        stop = await _send_ipc(name, {"meta": "shutdown"})
+        await asyncio.wait_for(serve_task, timeout=2.0)
+        return ping, stop
+
+    ping, stop = asyncio.run(run())
+    assert ping["pong"] is True
+    assert stop == {"ok": True}

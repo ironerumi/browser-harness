@@ -1,5 +1,5 @@
 """CDP WS holder + IPC relay (Unix socket on POSIX, TCP loopback on Windows). One daemon per BU_NAME."""
-import asyncio, json, os, platform, socket, sys, time, urllib.error, urllib.request
+import asyncio, json, math, os, platform, socket, sys, time, urllib.error, urllib.request
 from urllib.parse import urlparse
 from collections import deque
 from pathlib import Path
@@ -127,12 +127,36 @@ TOGGLE_BOOT_GRACE = 12
 # Cancellation should make an in-flight CDP call finish immediately. Keep the
 # drain bounded anyway so shutdown fails closed if a client ignores cancellation.
 RECOVERY_CANCEL_DRAIN_TIMEOUT = 2
+# Exit cleanly after this many seconds with no IPC activity so per-task named
+# daemons do not accumulate forever. Matches automation-browser's 20m idle window.
+DEFAULT_IDLE_TIMEOUT = 1200
+_UNSET = object()
 TAB_MARKER_JS = "if(!document.title.startsWith('\U0001F434'))document.title='\U0001F434 '+document.title"
 
 
 def tab_marker_enabled():
     """Whether the cosmetic controlled-tab title marker should be added."""
     return os.environ.get("BH_TAB_MARKER", "").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def idle_timeout_seconds():
+    """Seconds of IPC inactivity before the daemon exits cleanly, or None if disabled."""
+    raw = os.environ.get("BH_IDLE_TIMEOUT", "").strip().lower()
+    if not raw:
+        return DEFAULT_IDLE_TIMEOUT
+    if raw in {"0", "off", "false", "no", "none"}:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        log(f"invalid BH_IDLE_TIMEOUT={raw!r}; using default {DEFAULT_IDLE_TIMEOUT}s")
+        return DEFAULT_IDLE_TIMEOUT
+    if not math.isfinite(value):
+        log(f"invalid BH_IDLE_TIMEOUT={raw!r}; using default {DEFAULT_IDLE_TIMEOUT}s")
+        return DEFAULT_IDLE_TIMEOUT
+    if value <= 0:
+        return None
+    return value
 
 
 def _devtools_port_live(base):
@@ -817,8 +841,22 @@ class Daemon:
             return {"error": msg}
 
 
-async def serve(d):
+async def serve(d, idle_timeout=_UNSET):
+    if idle_timeout is _UNSET:
+        idle_timeout = idle_timeout_seconds()
+    loop = asyncio.get_running_loop()
+    last_activity = loop.time()
+    in_flight = 0
+    activity = asyncio.Event()
+    requests_idle = asyncio.Event()
+    requests_idle.set()
+
     async def handler(reader, writer):
+        nonlocal last_activity, in_flight
+        in_flight += 1
+        requests_idle.clear()
+        last_activity = loop.time()
+        activity.set()
         try:
             line = await reader.readline()
             if not line: return
@@ -834,16 +872,42 @@ async def serve(d):
                 pass
         finally:
             writer.close()
+            in_flight -= 1
+            last_activity = loop.time()
+            activity.set()
+            if in_flight == 0:
+                requests_idle.set()
+
+    async def idle_watchdog():
+        while not d.stop.is_set():
+            if in_flight > 0:
+                await requests_idle.wait()
+                continue
+            remaining = idle_timeout - (loop.time() - last_activity)
+            if remaining <= 0:
+                if in_flight == 0 and not d._shutting_down:
+                    log(f"idle timeout ({idle_timeout:g}s) with no IPC activity; shutting down")
+                    d.stop.set()
+                    return
+                continue
+            activity.clear()
+            try:
+                await asyncio.wait_for(activity.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                pass
 
     serve_task = asyncio.create_task(ipc.serve(NAME, handler))
     stop_task = asyncio.create_task(d.stop.wait())
     await asyncio.sleep(0.05)  # let serve() bind so sock_addr() resolves to the live endpoint
+    if in_flight == 0:
+        last_activity = loop.time()
+    idle_task = asyncio.create_task(idle_watchdog()) if idle_timeout is not None else None
     log(f"listening on {ipc.sock_addr(NAME)} (name={NAME}, remote={REMOTE_ID or 'local'})")
     try:
         await asyncio.wait({serve_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
         if serve_task.done(): await serve_task  # surfaces a serve crash
     finally:
-        for t in (serve_task, stop_task):
+        for t in (serve_task, stop_task, *([idle_task] if idle_task else [])):
             t.cancel()
             try: await t
             except (asyncio.CancelledError, Exception): pass
