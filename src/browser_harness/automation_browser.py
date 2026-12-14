@@ -12,10 +12,17 @@ or several ports are declared, execution stops naming the missing identity.
 An explicit BU_CDP_URL / BU_CDP_WS / BU_BROWSER_ID wins, and a machine without the
 config file keeps upstream's local Chrome discovery.
 
-On-demand hosts also declare `ensure=<command>`, run as `<command> <identity>` to
-start that Chrome before attaching (skipped under BH_REQUIRE_EXISTING_DAEMON=1), and
-`<identity>.lease=<file>`, which each CLI process holds with a shared flock so an
-idle reaper stops Chrome only when no CLI is using it. Without these keys nothing changes.
+On-demand hosts may also declare `ensure=<path>`, run as `[path, identity]` on
+non-telemetry CLI calls before setting BU_CDP_URL (skipped under
+BH_REQUIRE_EXISTING_DAEMON=1). Its stdout is discarded; a nonzero exit stops the
+CLI with stderr, or the exit code if stderr is empty.
+
+An optional `<identity>.lease=<file>` selects a shared flock held by the CLI
+before ensure runs and released when the CLI exits, including on failure. The
+lock waits for an idle reaper's exclusive lock; spawned daemons do not inherit
+it. The lease follows the resolved identity, including the sole-port fallback.
+Explicit endpoints bypass both ensure and the lease. Without these keys the
+existing attachment behavior is unchanged.
 """
 from __future__ import annotations
 

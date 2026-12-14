@@ -99,6 +99,12 @@ Measured with Codex only. Claude Code, Cursor, Playwright CLI and Claude in Chro
 
 OpenAI's Codex labels its browser feature "Browser use" in its settings. It is separate from Browser Use, the company behind this repo.
 
+## Automation browser (ironerumi fork)
+
+This fork also supports machine-configured, on-demand automation Chrome.
+See the [automation-browser configuration contract](src/browser_harness/automation_browser.py)
+for identity selection, startup hooks, and idle-reaper leases.
+
 ## Scale with Browser Use Cloud
 
 Use your local browser for logged-in, personal work. When you want many browsers in parallel, with live previews, proxies, stealth, CAPTCHA solving, and more, scale with [Browser Use Cloud](https://cloud.browser-use.com/new-api-key).
