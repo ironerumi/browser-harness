@@ -2,13 +2,17 @@
 
 The machine's automation browser is declared in ~/.config/automation-browser/config
 (dotfiles scripts/setup-automation-browser.sh): one Chrome per identity, each on a
-fixed loopback port. The identity comes from BU_NAME: a name starting with
-`ai-search` attaches to the `ai-search` Chrome, any other name (or none) to `work`.
-When the config has no `<identity>.port` key for that identity but declares exactly
-one port (an all-digit `<other>.port`), that sole identity is used instead, so a
-machine with a single automation browser works under any name. A present but
-malformed selected port never falls back. If the selected key is absent and zero
-or several ports are declared, execution stops naming the missing identity.
+fixed loopback port. The identity comes from BU_NAME: a name equal to a declared
+identity (any `<identity>.port` key) or starting with `<identity>-` attaches to
+that identity, the longest match winning, so `personal-daily-ops` selects
+`personal`. Otherwise a name starting with `ai-search` selects `ai-search`, and any
+other name (or none) `work`. When the config has no `<identity>.port` key for that
+identity but declares exactly one port (an all-digit `<other>.port`), that sole
+identity is used instead, so a machine with a single automation browser works
+under any name. A present but malformed selected port never falls back. If the
+selected port is malformed, or its key is absent without a sole valid fallback,
+execution stops naming the selected identity and, when any exist, listing the
+identities with all-digit ports as `(declared: ...)`.
 An explicit BU_CDP_URL / BU_CDP_WS / BU_BROWSER_ID wins, and a machine without the
 config file keeps upstream's local Chrome discovery.
 
@@ -61,13 +65,16 @@ def _select(env: MutableMapping[str, str], config: Path | None) -> tuple[dict[st
             f"no automation browser on this machine (kind={kind or 'missing'} in {config}); "
             "run dotfiles scripts/setup-automation-browser.sh on a chrome host, or set BU_CDP_URL"
         )
-    identity = identity_for(env.get("BU_NAME") or "default")
-    declared = [k.removesuffix(".port") for k, v in values.items() if k.endswith(".port") and v.isdigit()]
-    if f"{identity}.port" not in values and len(declared) == 1:
-        identity = declared[0]
+    name = env.get("BU_NAME") or "default"
+    declared = sorted((k.removesuffix(".port") for k in values if k.endswith(".port")), key=len, reverse=True)
+    identity = next((i for i in declared if name == i or name.startswith(f"{i}-")), None) or identity_for(name)
+    valid = [i for i in declared if values[f"{i}.port"].isdigit()]
+    if f"{identity}.port" not in values and len(valid) == 1:
+        identity = valid[0]
     port = values.get(f"{identity}.port", "")
     if not port.isdigit():
-        raise SystemExit(f"no {identity}.port in {config}; re-run dotfiles scripts/setup-automation-browser.sh")
+        known = f" (declared: {', '.join(sorted(valid))})" if valid else ""
+        raise SystemExit(f"no {identity}.port in {config}{known}; re-run dotfiles scripts/setup-automation-browser.sh")
     return values, identity, port
 
 
