@@ -1,5 +1,7 @@
 import asyncio
 import os
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -890,6 +892,15 @@ async def _send_ipc(name, payload):
     return await asyncio.to_thread(_roundtrip)
 
 
+@pytest.fixture
+def serve_runtime_dir(tmp_path):
+    if daemon.ipc.IS_WINDOWS:
+        yield tmp_path
+    else:
+        with tempfile.TemporaryDirectory(prefix="bh-", dir="/tmp") as runtime:
+            yield Path(runtime)
+
+
 def _setup_serve_ipc(monkeypatch, tmp_path, name="idle-test"):
     monkeypatch.setattr(daemon, "NAME", name)
     monkeypatch.setattr(daemon, "REMOTE_ID", None)
@@ -899,9 +910,9 @@ def _setup_serve_ipc(monkeypatch, tmp_path, name="idle-test"):
     return name
 
 
-def test_serve_exits_on_idle_timeout_and_cleans_up(monkeypatch, tmp_path):
+def test_serve_exits_on_idle_timeout_and_cleans_up(monkeypatch, serve_runtime_dir):
     """An idle daemon shuts down cleanly, closes its dedicated tab, and removes its socket."""
-    name = _setup_serve_ipc(monkeypatch, tmp_path, "idle-exit")
+    name = _setup_serve_ipc(monkeypatch, serve_runtime_dir, "idle-exit")
 
     async def run():
         d = _fresh_daemon()
@@ -919,9 +930,9 @@ def test_serve_exits_on_idle_timeout_and_cleans_up(monkeypatch, tmp_path):
     assert not endpoint.exists()
 
 
-def test_serve_resets_idle_timeout_on_ipc_activity(monkeypatch, tmp_path):
+def test_serve_resets_idle_timeout_on_ipc_activity(monkeypatch, serve_runtime_dir):
     """Periodic IPC calls keep the daemon alive past the initial idle deadline."""
-    name = _setup_serve_ipc(monkeypatch, tmp_path, "idle-reset")
+    name = _setup_serve_ipc(monkeypatch, serve_runtime_dir, "idle-reset")
 
     async def run():
         d = _fresh_daemon()
@@ -946,9 +957,9 @@ def test_serve_resets_idle_timeout_on_ipc_activity(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("barrier", ["shutting_down", "stopped"])
-def test_serve_rejects_requests_after_shutdown_decision(monkeypatch, tmp_path, barrier):
+def test_serve_rejects_requests_after_shutdown_decision(monkeypatch, serve_runtime_dir, barrier):
     """Queued connections cannot dispatch browser work after shutdown admission closes."""
-    name = _setup_serve_ipc(monkeypatch, tmp_path, "idle-admission")
+    name = _setup_serve_ipc(monkeypatch, serve_runtime_dir, "idle-admission")
     ipc_serve = daemon.ipc.serve
 
     async def run():
@@ -983,9 +994,9 @@ def test_serve_rejects_requests_after_shutdown_decision(monkeypatch, tmp_path, b
     asyncio.run(run())
 
 
-def test_serve_does_not_timeout_during_in_flight_request(monkeypatch, tmp_path):
+def test_serve_does_not_timeout_during_in_flight_request(monkeypatch, serve_runtime_dir):
     """A slow in-flight IPC request must finish even if it runs longer than idle_timeout."""
-    name = _setup_serve_ipc(monkeypatch, tmp_path, "idle-inflight")
+    name = _setup_serve_ipc(monkeypatch, serve_runtime_dir, "idle-inflight")
 
     class _SlowCDP(_FakeCDP):
         def __init__(self):
@@ -1027,9 +1038,9 @@ def test_serve_does_not_timeout_during_in_flight_request(monkeypatch, tmp_path):
     assert d.stop.is_set()
 
 
-def test_serve_disabled_idle_timeout_waits_for_shutdown(monkeypatch, tmp_path):
+def test_serve_disabled_idle_timeout_waits_for_shutdown(monkeypatch, serve_runtime_dir):
     """idle_timeout=None keeps the daemon alive until an explicit shutdown request."""
-    name = _setup_serve_ipc(monkeypatch, tmp_path, "idle-disabled")
+    name = _setup_serve_ipc(monkeypatch, serve_runtime_dir, "idle-disabled")
 
     async def run():
         d = _fresh_daemon()
