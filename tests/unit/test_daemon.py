@@ -894,6 +894,7 @@ def _setup_serve_ipc(monkeypatch, tmp_path, name="idle-test"):
     monkeypatch.setattr(daemon, "NAME", name)
     monkeypatch.setattr(daemon, "REMOTE_ID", None)
     monkeypatch.setattr(daemon.ipc, "BH_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(daemon.ipc, "_RUNTIME", tmp_path)
     monkeypatch.setattr(daemon.ipc, "BH_RUNTIME_DIR_SHARED", False)
     return name
 
@@ -911,6 +912,7 @@ def test_serve_exits_on_idle_timeout_and_cleans_up(monkeypatch, tmp_path):
 
     d = asyncio.run(run())
     assert d.stop.is_set()
+    assert d._shutting_down
     assert ("Target.closeTarget", {"targetId": "dedicated-tab-1"}, None) in d.cdp.calls
     assert d.dedicated_target_id is None
     endpoint = daemon.ipc.port_path(name) if daemon.ipc.IS_WINDOWS else daemon.ipc._sock_path(name)
@@ -924,20 +926,61 @@ def test_serve_resets_idle_timeout_on_ipc_activity(monkeypatch, tmp_path):
     async def run():
         d = _fresh_daemon()
         d.stop = asyncio.Event()
-        task = asyncio.create_task(daemon.serve(d, idle_timeout=0.14))
-        await asyncio.sleep(0.08)  # past 0.05s bind sleep, before 0.14s timeout
-        r1 = await _send_ipc(name, {"meta": "ping"})
-        await asyncio.sleep(0.08)
-        r2 = await _send_ipc(name, {"meta": "ping"})
-        # Total elapsed since start (>0.16s) exceeds idle_timeout (0.14s), yet
-        # both pings succeeded; now stay silent and confirm clean idle exit.
+        ready = asyncio.Event()
+        monkeypatch.setattr(daemon, "log", lambda message: ready.set())
+        task = asyncio.create_task(daemon.serve(d, idle_timeout=0.3))
+        await asyncio.wait_for(ready.wait(), timeout=2.0)
+        started = asyncio.get_running_loop().time()
+        responses = []
+        for _ in range(4):
+            await asyncio.sleep(0.1)
+            responses.append(await _send_ipc(name, {"meta": "ping"}))
+            assert not task.done()
+        assert asyncio.get_running_loop().time() - started > 0.3
         await asyncio.wait_for(task, timeout=2.0)
-        return r1, r2, d
+        return responses, d
 
-    r1, r2, d = asyncio.run(run())
-    assert r1["pong"] is True
-    assert r2["pong"] is True
+    responses, d = asyncio.run(run())
+    assert all(response["pong"] is True for response in responses)
     assert d.stop.is_set()
+
+
+@pytest.mark.parametrize("barrier", ["shutting_down", "stopped"])
+def test_serve_rejects_requests_after_shutdown_decision(monkeypatch, tmp_path, barrier):
+    """Queued connections cannot dispatch browser work after shutdown admission closes."""
+    name = _setup_serve_ipc(monkeypatch, tmp_path, "idle-admission")
+    ipc_serve = daemon.ipc.serve
+
+    async def run():
+        d = _fresh_daemon()
+        d.stop = asyncio.Event()
+        ready = asyncio.Event()
+        monkeypatch.setattr(daemon, "log", lambda message: ready.set())
+
+        async def serve_with_shutdown(name, handler):
+            async def queued_handler(reader, writer):
+                if barrier == "shutting_down":
+                    d._shutting_down = True
+                else:
+                    d.stop.set()
+                await handler(reader, writer)
+            await ipc_serve(name, queued_handler)
+
+        monkeypatch.setattr(daemon.ipc, "serve", serve_with_shutdown)
+        task = asyncio.create_task(daemon.serve(d, idle_timeout=None))
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=2.0)
+            response = await _send_ipc(name, {
+                "method": "Runtime.evaluate",
+                "params": {"expression": "1+1"},
+            })
+            assert response == {"error": "daemon is shutting down"}
+            assert d.cdp.calls == []
+        finally:
+            d.stop.set()
+            await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(run())
 
 
 def test_serve_does_not_timeout_during_in_flight_request(monkeypatch, tmp_path):

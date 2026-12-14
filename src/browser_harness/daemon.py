@@ -858,9 +858,12 @@ async def serve(d, idle_timeout=_UNSET):
         last_activity = loop.time()
         activity.set()
         try:
-            line = await reader.readline()
-            if not line: return
-            resp = await d.handle(json.loads(line))
+            if d._shutting_down or d.stop.is_set():
+                resp = {"error": "daemon is shutting down"}
+            else:
+                line = await reader.readline()
+                if not line: return
+                resp = await d.handle(json.loads(line))
             writer.write((json.dumps(resp, default=str) + "\n").encode())
             await writer.drain()
         except Exception as e:
@@ -887,6 +890,7 @@ async def serve(d, idle_timeout=_UNSET):
             if remaining <= 0:
                 if in_flight == 0 and not d._shutting_down:
                     log(f"idle timeout ({idle_timeout:g}s) with no IPC activity; shutting down")
+                    d._shutting_down = True
                     d.stop.set()
                     return
                 continue
