@@ -56,6 +56,19 @@ the checkbox so the agent can connect to your browser:
 - [`SKILL.md`](SKILL.md) teaches it the browser workflow.
 - [`src/browser_harness/`](src/browser_harness/) stays protected while the agent writes reusable helpers in its local workspace.
 
+### Daemon idle timeout
+
+Daemons exit after 1200 seconds (20 minutes) without IPC activity by default.
+Set `BH_IDLE_TIMEOUT` before starting the daemon to change the interval in seconds;
+`0`, `off`, `false`, `no`, `none`, or a negative value disables it. Invalid or
+non-finite values are logged and fall back to the default.
+
+IPC requests reset the interval; in-flight requests are never interrupted by
+the idle watchdog. Idle exit uses normal shutdown cleanup: closing daemon-owned
+dedicated tabs, removing the IPC endpoint and PID file, and stopping remote cloud
+browsers. Ordinary CLI calls auto-start a daemon again as needed;
+`BH_REQUIRE_EXISTING_DAEMON=1` instead fails if it has exited.
+
 ## Compared with other browser tools
 
 | | Works with | Browser it drives | What you approve in your own Chrome |
