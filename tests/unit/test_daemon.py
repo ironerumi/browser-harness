@@ -1018,15 +1018,16 @@ def test_serve_does_not_timeout_during_in_flight_request(monkeypatch, serve_runt
         d.session = "sess-1"
         d.target_id = "tab-1"
         d.stop = asyncio.Event()
-        serve_task = asyncio.create_task(daemon.serve(d, idle_timeout=0.06))
-        await asyncio.sleep(0.07)  # let serve bind
+        ready = asyncio.Event()
+        monkeypatch.setattr(daemon, "log", lambda message: ready.set())
+        serve_task = asyncio.create_task(daemon.serve(d, idle_timeout=0.3))
+        await asyncio.wait_for(ready.wait(), timeout=2.0)
         req_task = asyncio.create_task(_send_ipc(name, {
             "method": "Runtime.evaluate",
             "params": {"expression": "1+1"},
         }))
         await asyncio.wait_for(d.cdp.started.wait(), timeout=2.0)
-        # Wait 3x idle_timeout while request is still in flight.
-        await asyncio.sleep(0.18)
+        await asyncio.sleep(0.65)
         assert not serve_task.done(), "daemon timed out while IPC request was still in flight"
         d.cdp.release.set()
         resp = await asyncio.wait_for(req_task, timeout=2.0)
@@ -1045,7 +1046,10 @@ def test_serve_disabled_idle_timeout_waits_for_shutdown(monkeypatch, serve_runti
     async def run():
         d = _fresh_daemon()
         d.stop = asyncio.Event()
+        ready = asyncio.Event()
+        monkeypatch.setattr(daemon, "log", lambda message: ready.set())
         serve_task = asyncio.create_task(daemon.serve(d, idle_timeout=None))
+        await asyncio.wait_for(ready.wait(), timeout=2.0)
         await asyncio.sleep(0.12)
         assert not serve_task.done()
         ping = await _send_ipc(name, {"meta": "ping"})
