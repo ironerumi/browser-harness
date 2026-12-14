@@ -10,8 +10,9 @@ other name (or none) `work`. When the config has no `<identity>.port` key for th
 identity but declares exactly one port (an all-digit `<other>.port`), that sole
 identity is used instead, so a machine with a single automation browser works
 under any name. A present but malformed selected port never falls back. If the
-selected key is absent and zero or several ports are declared, execution stops
-naming the missing identity and the declared ones.
+selected port is malformed, or its key is absent without a sole valid fallback,
+execution stops naming the selected identity and, when any exist, listing the
+identities with all-digit ports as `(declared: ...)`.
 An explicit BU_CDP_URL / BU_CDP_WS / BU_BROWSER_ID wins, and a machine without the
 config file keeps upstream's local Chrome discovery.
 
