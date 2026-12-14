@@ -11,10 +11,16 @@ malformed selected port never falls back. If the selected key is absent and zero
 or several ports are declared, execution stops naming the missing identity.
 An explicit BU_CDP_URL / BU_CDP_WS / BU_BROWSER_ID wins, and a machine without the
 config file keeps upstream's local Chrome discovery.
+
+On-demand hosts also declare `ensure=<command>`, run as `<command> <identity>` to
+start that Chrome before attaching (skipped under BH_REQUIRE_EXISTING_DAEMON=1), and
+`<identity>.lease=<file>`, which each CLI process holds with a shared flock so an
+idle reaper stops Chrome only when no CLI is using it. Without these keys nothing changes.
 """
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import MutableMapping
 from pathlib import Path
 
@@ -36,11 +42,11 @@ def read_config(path: Path) -> dict[str, str]:
     return values
 
 
-def apply(env: MutableMapping[str, str] = os.environ, config: Path | None = None) -> None:
-    """Set BU_CDP_URL for BU_NAME's identity; exit naming the fix when that is impossible."""
+def _select(env: MutableMapping[str, str], config: Path | None) -> tuple[dict[str, str], str, str] | None:
+    """(config values, identity, port) for BU_NAME; None when an explicit endpoint wins or no config exists."""
     config = config or CONFIG
     if any(env.get(name) for name in EXPLICIT) or not config.is_file():
-        return
+        return None
     values = read_config(config)
     kind = values.get("kind", "")
     if kind != "chrome":
@@ -48,12 +54,37 @@ def apply(env: MutableMapping[str, str] = os.environ, config: Path | None = None
             f"no automation browser on this machine (kind={kind or 'missing'} in {config}); "
             "run dotfiles scripts/setup-automation-browser.sh on a chrome host, or set BU_CDP_URL"
         )
-    key = f"{identity_for(env.get('BU_NAME') or 'default')}.port"
-    declared = [k for k, v in values.items() if k.endswith(".port") and v.isdigit()]
-    if key not in values and len(declared) == 1:
-        key = declared[0]
-    port = values.get(key, "")
+    identity = identity_for(env.get("BU_NAME") or "default")
+    declared = [k.removesuffix(".port") for k, v in values.items() if k.endswith(".port") and v.isdigit()]
+    if f"{identity}.port" not in values and len(declared) == 1:
+        identity = declared[0]
+    port = values.get(f"{identity}.port", "")
     if not port.isdigit():
-        raise SystemExit(f"no {key} in {config}; re-run dotfiles scripts/setup-automation-browser.sh")
+        raise SystemExit(f"no {identity}.port in {config}; re-run dotfiles scripts/setup-automation-browser.sh")
+    return values, identity, port
+
+
+def lease_path(env: MutableMapping[str, str] = os.environ, config: Path | None = None) -> Path | None:
+    """The selected identity's lease file; None when the config declares none."""
+    selected = _select(env, config)
+    lease = selected and selected[0].get(f"{selected[1]}.lease")
+    return Path(lease).expanduser() if lease else None
+
+
+def apply(env: MutableMapping[str, str] = os.environ, config: Path | None = None) -> None:
+    """Set BU_CDP_URL for BU_NAME's identity; exit naming the fix when that is impossible."""
+    selected = _select(env, config)
+    if selected is None:
+        return
+    values, identity, port = selected
+    ensure = values.get("ensure")
+    if ensure and env.get("BH_REQUIRE_EXISTING_DAEMON") != "1":
+        try:
+            result = subprocess.run([ensure, identity], capture_output=True, text=True)
+        except OSError as exc:
+            raise SystemExit(f"cannot run {ensure} {identity}: {exc}") from exc
+        if result.returncode:
+            detail = result.stderr.strip() or f"exit {result.returncode}"
+            raise SystemExit(f"{ensure} {identity} failed: {detail}")
     env["BU_CDP_URL"] = f"http://127.0.0.1:{port}"
     env[SELECTED_ENDPOINT] = env["BU_CDP_URL"]

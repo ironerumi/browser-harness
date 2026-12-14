@@ -550,19 +550,26 @@ def ensure_daemon(wait=None, name=None, env=None):
     """Idempotent. Self-heals stale daemon, closed Chrome (launches it), cold
     Chrome, and missing Allow on chrome://inspect."""
     if daemon_alive(name):
-        _verify_daemon_endpoint(name, env)
         # Stale daemons accept connects AND reply to meta:* (pure Python) even when the
         # CDP WS to Chrome is dead — probe with a real CDP call and require "result".
         # Must go through ipc.connect so this works on Windows (TCP loopback) too;
         # raw AF_UNIX here would fail on every warm call and churn the daemon.
+        healthy = False
         for last in (False, True):
             try:
                 s, token = ipc.connect(name or NAME, timeout=3.0)
                 resp = ipc.request(s, token, {"method": "Target.getTargets", "params": {}})
-                if "result" in resp: return
+                healthy = "result" in resp
             except Exception:
                 pass
-            if not last: time.sleep(0.5)
+            if healthy or last: break
+            time.sleep(0.5)
+        # ironerumi fork: probe before the endpoint check, so a daemon left on a Chrome
+        # that exited (and restarted on the same port with a new WebSocket GUID) is
+        # replaced below, while a healthy daemon on a different endpoint is still refused.
+        if healthy:
+            _verify_daemon_endpoint(name, env)
+            return
         browser_kind = daemon_browser_kind(name)
         if browser_kind in {"cloud", None}:
             # A stale Cloud daemon still owns a billable browser. Its shutdown

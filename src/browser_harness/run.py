@@ -1,4 +1,4 @@
-import json, os, sys, time, urllib.request
+import contextlib, json, os, sys, time, urllib.request
 from io import StringIO
 
 # Windows default stdout/stderr encoding is cp1252
@@ -238,6 +238,32 @@ def _telemetry_browser(task):
 
 
 def main():
+    # ironerumi fork: hold the automation browser's shared lease while this CLI runs.
+    with _automation_lease():
+        _main()
+
+
+@contextlib.contextmanager
+def _automation_lease():
+    """Shared flock on the selected identity's lease file (ironerumi fork).
+
+    The fd is close-on-exec, so spawned daemons never hold the lease past this process."""
+    path = automation_browser.lease_path()
+    if path is None:
+        yield
+        return
+    import fcntl
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _main():
     global _helper_call_count
     args = sys.argv[1:]
     if args and args[0] == "telemetry":
