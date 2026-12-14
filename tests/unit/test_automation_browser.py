@@ -88,6 +88,56 @@ def test_no_fallback_stops_naming_missing_identity(tmp_path, ports, name, missin
     assert "BU_CDP_URL" not in env
 
 
+MULTI = "public.port=9229\ndeal-hound.port=9230\npersonal.port=9227\n"
+
+
+@pytest.mark.parametrize(("name", "identity", "port"), [
+    ("personal", "personal", "9227"),
+    ("personal-daily-ops", "personal", "9227"),
+    ("public", "public", "9229"),
+    ("public-watch", "public", "9229"),
+    ("deal-hound", "deal-hound", "9230"),
+    ("deal-hound-check", "deal-hound", "9230"),
+])
+def test_bu_name_matches_declared_identity(tmp_path, name, identity, port):
+    config, calls = ensure_config(tmp_path, MULTI, extra=f"{identity}.lease={tmp_path}/{identity}.lease\n")
+    env = {"BU_NAME": name}
+    assert automation_browser.lease_path(env, config) == tmp_path / f"{identity}.lease"
+    automation_browser.apply(env, config)
+    assert env["BU_CDP_URL"] == f"http://127.0.0.1:{port}"
+    assert calls.read_text() == f"{identity}\n"
+
+
+@pytest.mark.parametrize(("name", "url"), [
+    ("deal", "http://127.0.0.1:9231"),
+    ("deal-check", "http://127.0.0.1:9231"),
+    ("deal-hound", "http://127.0.0.1:9230"),
+    ("deal-hound-check", "http://127.0.0.1:9230"),
+])
+def test_longest_declared_identity_wins(tmp_path, name, url):
+    path = tmp_path / "config"
+    path.write_text("kind=chrome\ndeal.port=9231\ndeal-hound.port=9230\n")
+    env = {"BU_NAME": name}
+    automation_browser.apply(env, path)
+    assert env["BU_CDP_URL"] == url
+
+
+def test_declared_identity_needs_a_name_boundary(tmp_path):
+    path = tmp_path / "config"
+    path.write_text("kind=chrome\n" + MULTI)
+    with pytest.raises(SystemExit, match="no work.port in .*personal"):
+        automation_browser.apply({"BU_NAME": "personalize"}, path)
+
+
+def test_malformed_declared_identity_does_not_fall_back(tmp_path):
+    path = tmp_path / "config"
+    path.write_text("kind=chrome\npersonal.port=abc\nwork.port=9223\n")
+    env = {"BU_NAME": "personal-ops"}
+    with pytest.raises(SystemExit, match="no personal.port in "):
+        automation_browser.apply(env, path)
+    assert "BU_CDP_URL" not in env
+
+
 def test_telemetry_is_off(monkeypatch):
     for name in telemetry.DISABLE_ENVS:
         monkeypatch.delenv(name, raising=False)
