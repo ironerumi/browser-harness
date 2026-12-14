@@ -137,7 +137,9 @@ def test_reuse_requires_selected_browser(config, monkeypatch, entry, endpoint, t
     else:
         with pytest.raises(RuntimeError, match="stop that daemon.*--reload, then re-run"):
             getattr(admin, entry)(name="scoped")
-        assert methods == [{"meta": "ping"}]
+        # A healthy daemon on another endpoint is refused; ensure_daemon probes health first.
+        probed = [{"method": "Target.getTargets", "params": {}}] if entry == "ensure_daemon" else []
+        assert methods == [*probed, {"meta": "ping"}]
     sock.close.assert_called()
 
 
@@ -243,3 +245,128 @@ def test_telemetry_controls_remain_off_without_writes(tmp_path, monkeypatch, cap
         assert (config_dir / "telemetry.json").read_bytes() == before
     else:
         assert not config_dir.exists()
+
+
+ENSURE = "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$0.calls\"\necho started\n"
+
+
+def ensure_config(tmp_path, ports="work.port=9223\nai-search.port=9225\n", script=ENSURE, extra=""):
+    ensure = tmp_path / "ensure"
+    ensure.write_text(script)
+    ensure.chmod(0o755)
+    path = tmp_path / "config"
+    path.write_text(f"kind=chrome\nensure={ensure}\n{ports}{extra}")
+    return path, tmp_path / "ensure.calls"
+
+
+@pytest.mark.parametrize(("ports", "name", "identity", "url"), [
+    ("work.port=9223\nai-search.port=9225\n", None, "work", "http://127.0.0.1:9223"),
+    ("work.port=9223\nai-search.port=9225\n", "ai-search-x", "ai-search", "http://127.0.0.1:9225"),
+    ("personal.port=9227\n", "ai-search-x", "personal", "http://127.0.0.1:9227"),
+])
+def test_ensure_starts_resolved_identity(tmp_path, capfd, ports, name, identity, url):
+    config, calls = ensure_config(tmp_path, ports)
+    env = {} if name is None else {"BU_NAME": name}
+    automation_browser.apply(env, config)
+    assert calls.read_text() == f"{identity}\n"
+    assert env["BU_CDP_URL"] == url
+    assert capfd.readouterr().out == ""
+
+
+@pytest.mark.parametrize("skip", [{"BH_REQUIRE_EXISTING_DAEMON": "1"}, {"BU_CDP_URL": "given"}, {"BU_CDP_WS": "given"}])
+def test_ensure_skipped(tmp_path, skip):
+    config, calls = ensure_config(tmp_path)
+    automation_browser.apply(dict(skip), config)
+    assert not calls.exists()
+
+
+def test_ensure_failure_stops_with_its_stderr(tmp_path):
+    config, _ = ensure_config(tmp_path, script="#!/bin/sh\necho 'work did not answer in 60s' >&2\nexit 3\n")
+    env = {}
+    with pytest.raises(SystemExit, match="ensure work failed: work did not answer in 60s"):
+        automation_browser.apply(env, config)
+    assert "BU_CDP_URL" not in env
+
+
+def test_lease_path_follows_selected_identity(tmp_path):
+    config, _ = ensure_config(tmp_path, "personal.port=9227\n", extra=f"personal.lease={tmp_path}/personal.lease\n")
+    assert automation_browser.lease_path({"BU_NAME": "work"}, config) == tmp_path / "personal.lease"
+    assert automation_browser.lease_path({"BU_CDP_URL": "given"}, config) is None
+    assert automation_browser.lease_path({}, tmp_path / "missing") is None
+    assert automation_browser.lease_path({}, ensure_config(tmp_path)[0]) is None
+
+
+LEASE_PROBE = """
+import fcntl, subprocess, sys
+probe = open(LEASE, "a")
+try:
+    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print("free")
+except BlockingIOError:
+    print("held")
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], close_fds=False)
+print(child.pid)
+"""
+
+
+def test_cli_holds_shared_lease_only_for_its_lifetime(tmp_path, monkeypatch):
+    import fcntl
+    import signal
+    import sys
+    from io import StringIO
+    from unittest.mock import patch
+
+    from browser_harness import run
+
+    lease = tmp_path / "state" / "work.lease"
+    config, _ = ensure_config(tmp_path, extra=f"work.lease={lease}\n")
+    monkeypatch.setattr(automation_browser, "CONFIG", config)
+    stdout = StringIO()
+    with patch.object(sys, "argv", ["browser-harness"]), \
+         patch("browser_harness.run.ensure_daemon"), \
+         patch("browser_harness.run.print_update_banner"), \
+         patch("sys.stdin", StringIO(f"LEASE = {str(lease)!r}\n" + LEASE_PROBE)), \
+         patch("sys.stdout", stdout):
+        run.main()
+    held, pid = stdout.getvalue().split()
+    try:
+        assert held == "held"
+        with open(lease, "a") as probe:  # free once the CLI returns, though its child lives on
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.kill(int(pid), signal.SIGKILL)
+
+
+def test_stale_daemon_on_restarted_chrome_is_respawned(config, monkeypatch):
+    from browser_harness import admin
+
+    for key in automation_browser.EXPLICIT:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(automation_browser.SELECTED_ENDPOINT, "")
+    automation_browser.apply(config=config)
+    monkeypatch.setattr(admin, "daemon_alive", lambda _name: True)
+    monkeypatch.setattr(admin, "daemon_browser_kind", lambda _name: "cdp")
+    monkeypatch.setattr(admin.time, "sleep", lambda _s: None)
+    sock = Mock()
+    monkeypatch.setattr(admin.ipc, "connect", lambda _name, timeout: (sock, None))
+    methods = []
+
+    def request(_sock, _token, req):
+        methods.append(req)
+        return {"error": "CDP websocket closed"}
+
+    restarted = []
+
+    class Spawned(Exception):
+        pass
+
+    def popen(*a, **kw):
+        raise Spawned
+
+    monkeypatch.setattr(admin.ipc, "request", request)
+    monkeypatch.setattr(admin, "restart_daemon", restarted.append)
+    monkeypatch.setattr(admin.subprocess, "Popen", popen)
+    with pytest.raises(Spawned):
+        admin.ensure_daemon(name="scoped")
+    assert restarted == ["scoped"]
+    assert {"meta": "ping"} not in methods

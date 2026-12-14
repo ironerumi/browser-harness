@@ -102,11 +102,13 @@ For a machine-readable health check, an orchestrator can set `BU_NAME` to an
 already-provisioned daemon and run:
 
 ```bash
-browser-harness doctor --json --require-existing-daemon
+BH_REQUIRE_EXISTING_DAEMON=1 browser-harness doctor --json --require-existing-daemon
 ```
 
 This prints a versioned JSON report and exits nonzero unless that exact daemon
-has a live browser connection. It never starts or discovers another browser.
+has a live browser connection. The environment setting also suppresses the
+fork's [on-demand startup hook](src/browser_harness/automation_browser.py), so this
+invocation never starts or discovers another browser.
 
 If this still fails, inspect `src/browser_harness/admin.py`, `src/browser_harness/daemon.py`, and `src/browser_harness/_ipc.py`.
 
