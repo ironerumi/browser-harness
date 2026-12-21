@@ -917,11 +917,24 @@ def test_keep_tab_fails_once_a_daemon_is_closing_the_tab(quiet_serve, kept_tabs)
     assert list(kept_tabs.iterdir()) == []
 
 
-def test_unanswered_close_still_refuses_a_later_keep(monkeypatch, quiet_serve):
+def test_create_target_rejects_for_tab():
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP()
+
+    response = asyncio.run(d.handle({"method": "Target.createTarget", "params": {"forTab": True}}))
+
+    assert "forTab" in response["error"]
+    assert d.cdp.calls == []
+
+
+@pytest.mark.parametrize("lost_connection", [False, True])
+def test_unanswered_close_still_refuses_a_later_keep(monkeypatch, quiet_serve, lost_connection):
     """Chrome may yet act on the close, so a keep must not report success."""
     class _SilentCloseCDP(_AttachCDP):
         async def send_raw(self, method, params=None, session_id=None):
             if method == "Target.closeTarget":
+                if lost_connection:
+                    raise ConnectionError("WebSocket connection closed")
                 await asyncio.Event().wait()
             return await super().send_raw(method, params, session_id)
 

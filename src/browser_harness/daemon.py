@@ -680,13 +680,15 @@ class Daemon:
                 self.cdp.send_raw("Target.closeTarget", {"targetId": target_id}),
                 timeout=CLOSE_TABS_STEP_TIMEOUT,
             )
-        except asyncio.TimeoutError:
-            # Chrome may still act on it, so the claim stays: a keep_tab() must fail.
-            log(f"close tab {target_id} on shutdown: no answer")
-        except Exception as e:
+        except RuntimeError as e:
+            # Chrome's own refusal: the tab stays open and can be kept again.
             log(f"close tab {target_id} on shutdown: {e!r}")
             self._claimed_tabs.discard(target_id)
             release_claim(target_id)
+        except Exception as e:
+            # No answer or a lost connection: Chrome may still act on the close, so
+            # the claim stays and a later keep_tab() fails.
+            log(f"close tab {target_id} on shutdown, outcome unknown: {e!r}")
 
     async def close_opened_tabs(self):
         """Close every tab this daemon opened and their pop-ups, except kept ones.
@@ -998,6 +1000,10 @@ class Daemon:
             if method == "Target.createTarget":
                 if self._shutting_down:
                     return {"error": "daemon is shutting down"}
+                if params.get("forTab"):
+                    # Chrome names no link from a "tab" target to its page, so the
+                    # pop-ups of such a tab could not be closed on shutdown.
+                    return {"error": "Target.createTarget: forTab is not supported, use the page target"}
                 return {"result": await self._create_tab(params)}
             return {"result": await self._send_in_session(method, params, sid)}
         except Exception as e:
