@@ -465,7 +465,7 @@ def close_tab(target=None):
     cdp("Target.closeTarget", targetId=target_id)
 
 def keep_tab(target=None):
-    """Leave a tab, and the pop-ups it opened, open when the daemon shuts down.
+    """Leave a tab this daemon opened, and its pop-ups, open when the daemon shuts down.
     If `target` is omitted, keeps the currently attached tab. Accepts what
     close_tab() accepts; only close_tab() or the user closes a kept tab.
     Not for Browser Use Cloud: that browser stops with its daemon."""

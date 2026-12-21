@@ -34,13 +34,6 @@ def inspect_marker() -> Path:
     return config_dir() / "inspect-opened"
 
 
-def kept_tab_marker(target_id: str) -> Path:
-    """Shared by every daemon: a file while the tab is kept, a directory while
-    it cannot be, since a daemon is closing it or Chrome ends it with its daemon.
-    Creating either is atomic, so only one can win."""
-    return config_dir() / "kept-tabs" / target_id
-
-
 def runtime_dir() -> Path:
     raw = os.environ.get("BH_RUNTIME_DIR")
     return ensure_private_dir(Path(raw).expanduser().resolve() if raw else home_dir() / "runtime")

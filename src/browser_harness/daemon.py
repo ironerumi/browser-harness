@@ -431,54 +431,6 @@ def harness_opened_inspect():
         return False
 
 
-def mark_kept(target_id):
-    """Mark a tab as kept. False when a daemon is already closing it."""
-    marker = paths.kept_tab_marker(target_id)
-    paths.ensure_private_dir(marker.parent)
-    try:
-        marker.touch(exist_ok=False)
-    except FileExistsError:
-        return marker.is_file()
-    return True
-
-
-def claim_for_closing(target_id):
-    """Claim a tab, so keep_tab() can no longer mark it. False when it is kept."""
-    try:
-        marker = paths.kept_tab_marker(target_id)
-        try:
-            paths.ensure_private_dir(marker.parent)
-            marker.mkdir()
-            return True
-        except FileExistsError:
-            # Only the daemon that opened a tab claims it, so a directory here is
-            # left from a shutdown that was killed.
-            return marker.is_dir()
-        except OSError:
-            marker.stat()
-            return False
-    except FileNotFoundError:
-        return True  # the directory is read-only and holds no mark for this tab
-    except OSError as e:
-        # Someone may have kept it for the work it holds.
-        log(f"left tab {target_id} open, cannot tell whether it is kept: {e!r}")
-        return False
-
-
-def is_claimed(target_id):
-    try:
-        return paths.kept_tab_marker(target_id).is_dir()
-    except OSError:
-        return False
-
-
-def release_claim(target_id):
-    try:
-        paths.kept_tab_marker(target_id).rmdir()
-    except OSError:
-        pass
-
-
 def is_reusable_new_tab_page(t):
     """The browser's own New Tab Page, ex: from a fresh launch"""
     return t["type"] == "page" and t.get("url", "").startswith(
@@ -511,8 +463,8 @@ class Daemon:
         self.opened_targets = set()  # tabs created through this daemon
         self.openers = {}  # pop-up target ID -> ID of the tab that opened it
         self._creating_tabs = set()
-        self._claimed_tabs = set()  # tabs this shutdown is closing
-        self._refused_tabs = set()  # those of them Chrome refused to close
+        self.kept_targets = set()  # tabs marked with keep_tab()
+        self._ending_contexts = set()  # browser contexts Chrome disposes with this daemon
         self._discovery_session = None
         self._detached = {}  # session ID -> future resolved when it detaches
         self._session_state_lock = asyncio.Lock()
@@ -654,21 +606,17 @@ class Daemon:
             if t.get("openerId"):
                 self.openers.setdefault(t["targetId"], t["openerId"])
 
-    def _claim_tab(self, target_id):
-        """Claim an opened tab, or a pop-up descending from one, for closing.
+    def _is_ours(self, target_id):
+        """True for a tab this daemon opened, or a pop-up descending from one."""
+        while target_id and target_id not in self.opened_targets:
+            target_id = self.openers.get(target_id)
+        return bool(target_id)
 
-        Claims from the opened tab down to the pop-up, so a keep_tab() on any
-        tab of that line either protects all below it or reports a failure."""
-        if target_id in self._claimed_tabs:
-            return True
-        if target_id not in self.opened_targets:
-            opener = self.openers.get(target_id)
-            if opener is None or not self._claim_tab(opener):
-                return False
-        if not claim_for_closing(target_id):
-            return False
-        self._claimed_tabs.add(target_id)
-        return True
+    def _is_kept(self, target_id):
+        """True when the tab, or one it descends from, is marked with keep_tab()."""
+        while target_id and target_id not in self.kept_targets:
+            target_id = self.openers.get(target_id)
+        return bool(target_id)
 
     async def _list_tabs(self):
         """IDs of the open tabs, or None when Chrome does not answer."""
@@ -685,21 +633,14 @@ class Daemon:
         self._record_openers(targets)
         return [t["targetId"] for t in targets if t["type"] == "page"]
 
-    async def _close_claimed_tab(self, target_id):
+    async def _close_tab(self, target_id):
         try:
             await asyncio.wait_for(
                 self.cdp.send_raw("Target.closeTarget", {"targetId": target_id}),
                 timeout=CLOSE_TABS_STEP_TIMEOUT,
             )
-        except RuntimeError as e:
-            # Chrome's own refusal: the tab stays open and can be kept again, once
-            # its pop-ups are closed too.
-            log(f"close tab {target_id} on shutdown: {e!r}")
-            self._refused_tabs.add(target_id)
         except Exception as e:
-            # No answer or a lost connection: Chrome may still act on the close, so
-            # the claim stays and a later keep_tab() fails.
-            log(f"close tab {target_id} on shutdown, outcome unknown: {e!r}")
+            log(f"close tab {target_id} on shutdown: {e!r}")
 
     async def close_opened_tabs(self):
         """Close every tab this daemon opened and their pop-ups, except kept ones.
@@ -708,38 +649,20 @@ class Daemon:
         while the tabs close. The wait for tabs still being created has no limit
         of its own: it ends with Chrome's answer, a lost connection, or the
         SIGTERM restart_daemon() sends after 15s."""
-        loop = asyncio.get_running_loop()
         tried = set()
-        gone_by = 0
         while self.opened_targets or self._creating_tabs:
             opened_before = len(self.opened_targets)
             listed = await self._list_tabs() if self.opened_targets else []
-            candidates = [*self.opened_targets, *self.openers] if listed is None else listed
-            fresh = [t for t in candidates if t not in tried and self._claim_tab(t)]
+            if listed is None:
+                listed = [*self.opened_targets, *self.openers]
+            fresh = [t for t in listed if t not in tried and self._is_ours(t) and not self._is_kept(t)]
             if fresh:
                 tried.update(fresh)
-                await asyncio.gather(*(self._close_claimed_tab(t) for t in fresh))
-                gone_by = loop.time() + CLOSE_TABS_STEP_TIMEOUT
-            elif len(self.opened_targets) != opened_before:
-                continue  # created during the listing, which may miss it
+                await asyncio.gather(*(self._close_tab(t) for t in fresh))
             elif self._creating_tabs:
                 await asyncio.wait(set(self._creating_tabs), return_when=asyncio.FIRST_COMPLETED)
-            elif (self._claimed_tabs - self._refused_tabs).intersection(listed or []) and loop.time() < gone_by:
-                await asyncio.sleep(0.05)  # Chrome confirms a close before the tab is gone
-            else:
-                break
-        if not self._claimed_tabs:
-            return
-        # A close without an answer may still land. Its tab stays claimed, and so do
-        # the tabs above it: keeping one of those would promise to protect it.
-        held = set()
-        for target_id in self._claimed_tabs - self._refused_tabs:
-            if listed is None or target_id in listed:
-                while target_id in self._claimed_tabs:
-                    held.add(target_id)
-                    target_id = self.openers.get(target_id)
-        for target_id in self._claimed_tabs - held:
-            release_claim(target_id)
+            elif len(self.opened_targets) == opened_before:
+                break  # else a tab was created during the listing, which may miss it
 
     async def _enable_default_domains(self, session_id):
         """Enable Page/DOM/Runtime/Network on a CDP session.
@@ -947,18 +870,21 @@ class Daemon:
             target_id = req.get("target_id") or self.target_id
             if not target_id:
                 return {"error": "not_attached"}
-            # Check that the tab exists before marking it, so a mistyped ID leaves no
-            # mark, and again after: another daemon may just have closed it.
             try:
                 info = (await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id}))["targetInfo"]
-                if info["type"] != "page":  # also Chrome's hidden targets, which end with their session
-                    return {"error": f"keep_tab {target_id}: not a page target but {info['type']!r}"}
-                context = info.get("browserContextId")
-                if (context and is_claimed(context)) or not mark_kept(target_id):
-                    return {"error": f"keep_tab {target_id}: the tab is being closed or ends with its daemon"}
-                await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id})
             except Exception as e:
                 return {"error": f"keep_tab {target_id}: {e}"}
+            if info["type"] != "page":  # also Chrome's hidden targets, which end with their session
+                return {"error": f"keep_tab {target_id}: not a page target but {info['type']!r}"}
+            self._record_openers([info])
+            if not self._is_ours(target_id):
+                return {"error": f"keep_tab {target_id}: daemon {NAME!r} did not open this tab and will not close it; "
+                                 "if another daemon opened it, keep it under that BU_NAME"}
+            if info.get("browserContextId") in self._ending_contexts:
+                return {"error": f"keep_tab {target_id}: its browser context ends with this daemon (disposeOnDetach)"}
+            if self._shutting_down:
+                return {"error": "daemon is shutting down"}
+            self.kept_targets.add(target_id)
             return {"target_id": target_id}
         if meta == "set_session":
             async with self._session_state_lock:
@@ -1029,15 +955,8 @@ class Daemon:
                     return {"error": "Target.createTarget: forTab is not supported, use the page target"}
                 return {"result": await self._create_tab(params)}
             result = await self._send_in_session(method, params, sid)
-            if method == "Target.createBrowserContext" and params.get("disposeOnDetach") and not REMOTE_ID:
-                # Chrome ends every tab in it with this session. The claim makes
-                # keep_tab() refuse them, and is never released: the context
-                # outlives the last step of the shutdown.
-                context = result["browserContextId"]
-                claim_for_closing(context)
-                if not is_claimed(context):
-                    await self.cdp.send_raw("Target.disposeBrowserContext", {"browserContextId": context})
-                    return {"error": f"{method}: cannot record in {paths.config_dir()} that its tabs end with the daemon"}
+            if method == "Target.createBrowserContext" and params.get("disposeOnDetach"):
+                self._ending_contexts.add(result["browserContextId"])
             return {"result": result}
         except Exception as e:
             msg = str(e)
