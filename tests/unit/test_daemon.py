@@ -430,6 +430,7 @@ class _AttachCDP(_FakeCDP):
         self.created = 0
         self.closed = []
         self.fail_method = fail_method
+        self.contexts = []
 
     async def send_raw(self, method, params=None, session_id=None):
         self.calls.append((method, params, session_id))
@@ -444,6 +445,8 @@ class _AttachCDP(_FakeCDP):
             return {"targetId": tid}
         if method == "Target.attachToTarget":
             return {"sessionId": f"session-for-{params['targetId']}"}
+        if method == "Target.getBrowserContexts":
+            return {"browserContextIds": self.contexts}
         if method == "Target.getTargetInfo":
             return {"targetInfo": next(t for t in self.targets if t["targetId"] == params["targetId"])}
         if method == "Target.closeTarget":
@@ -853,21 +856,17 @@ def test_keep_tab_fails_for_a_tab_the_daemon_did_not_open():
     assert d.kept_targets == set()
 
 
-def test_keep_tab_fails_in_a_context_that_ends_with_the_daemon():
-    class _ContextCDP(_AttachCDP):
-        async def send_raw(self, method, params=None, session_id=None):
-            if method == "Target.createBrowserContext":
-                return {"browserContextId": "disposable"}
-            return await super().send_raw(method, params, session_id)
+def test_keep_tab_fails_in_a_context_made_over_cdp():
+    """Whichever daemon made it: Chrome can end the context with that daemon."""
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP([{**_page("tab"), "browserContextId": "disposable"}])
+    d.cdp.contexts = ["disposable"]
+    d.opened_targets.add("tab")
 
-    async def run():
-        d = daemon.Daemon()
-        d.cdp = _ContextCDP([{**_page("tab"), "browserContextId": "disposable"}])
-        d.opened_targets.add("tab")
-        await d.handle({"method": "Target.createBrowserContext", "params": {"disposeOnDetach": True}})
-        return await d.handle({"meta": "keep_tab", "target_id": "tab"})
+    response = asyncio.run(d.handle({"meta": "keep_tab", "target_id": "tab"}))
 
-    assert "disposeOnDetach" in asyncio.run(run())["error"]
+    assert "browser context" in response["error"]
+    assert d.kept_targets == set()
 
 
 @pytest.mark.parametrize("remote_id", [None, "remote-browser-id"])

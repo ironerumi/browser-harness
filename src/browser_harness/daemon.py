@@ -464,7 +464,6 @@ class Daemon:
         self.openers = {}  # pop-up target ID -> ID of the tab that opened it
         self._creating_tabs = set()
         self.kept_targets = set()  # tabs marked with keep_tab()
-        self._ending_contexts = set()  # browser contexts Chrome disposes with this daemon
         self._discovery_session = None
         self._detached = {}  # session ID -> future resolved when it detaches
         self._session_state_lock = asyncio.Lock()
@@ -872,6 +871,7 @@ class Daemon:
                 return {"error": "not_attached"}
             try:
                 info = (await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id}))["targetInfo"]
+                contexts = (await self.cdp.send_raw("Target.getBrowserContexts"))["browserContextIds"]
             except Exception as e:
                 return {"error": f"keep_tab {target_id}: {e}"}
             if info["type"] != "page":  # also Chrome's hidden targets, which end with their session
@@ -880,8 +880,8 @@ class Daemon:
             if not self._is_ours(target_id):
                 return {"error": f"keep_tab {target_id}: daemon {NAME!r} did not open this tab and will not close it; "
                                  "if another daemon opened it, keep it under that BU_NAME"}
-            if info.get("browserContextId") in self._ending_contexts:
-                return {"error": f"keep_tab {target_id}: its browser context ends with this daemon (disposeOnDetach)"}
+            if info.get("browserContextId") in contexts:  # only those made over CDP are listed
+                return {"error": f"keep_tab {target_id}: its browser context can end with the daemon that created it"}
             if self._shutting_down:
                 return {"error": "daemon is shutting down"}
             self.kept_targets.add(target_id)
@@ -954,10 +954,7 @@ class Daemon:
                     # pop-ups of such a tab could not be closed on shutdown.
                     return {"error": "Target.createTarget: forTab is not supported, use the page target"}
                 return {"result": await self._create_tab(params)}
-            result = await self._send_in_session(method, params, sid)
-            if method == "Target.createBrowserContext" and params.get("disposeOnDetach"):
-                self._ending_contexts.add(result["browserContextId"])
-            return {"result": result}
+            return {"result": await self._send_in_session(method, params, sid)}
         except Exception as e:
             msg = str(e)
             if "Session with given id not found" in msg and sid:
