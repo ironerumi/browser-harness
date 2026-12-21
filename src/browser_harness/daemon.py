@@ -721,8 +721,14 @@ class Daemon:
                 await asyncio.sleep(0.05)  # Chrome confirms a close before the tab is gone
             else:
                 break
-        gone = self._claimed_tabs.difference(listed) if self._claimed_tabs and listed is not None else set()
-        for target_id in gone | self._refused_tabs:
+        if not self._claimed_tabs:
+            return
+        release = set() if listed is None else self._claimed_tabs.difference(listed)
+        if self._claimed_tabs == release | self._refused_tabs:
+            # No close is still open, so no pop-up of a refused tab can vanish
+            # after a keep_tab() on that tab.
+            release |= self._refused_tabs
+        for target_id in release:
             release_claim(target_id)
 
     async def _enable_default_domains(self, session_id):
@@ -1006,7 +1012,7 @@ class Daemon:
             if method == "Target.createTarget":
                 if self._shutting_down:
                     return {"error": "daemon is shutting down"}
-                if params.get("forTab"):
+                if params.get("forTab") and not REMOTE_ID:
                     # Chrome names no link from a "tab" target to its page, so the
                     # pop-ups of such a tab could not be closed on shutdown.
                     return {"error": "Target.createTarget: forTab is not supported, use the page target"}

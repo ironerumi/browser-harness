@@ -955,14 +955,43 @@ def test_refused_opener_stays_claimed_until_its_popups_close(quiet_serve, kept_t
     assert after == {"target_id": "opener"}
 
 
-def test_create_target_rejects_for_tab():
+def test_refused_opener_stays_claimed_while_a_popup_close_is_unanswered(
+    monkeypatch, quiet_serve, kept_tabs
+):
+    class _RefuseAndHangCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.closeTarget":
+                if params["targetId"] == "opener":
+                    raise RuntimeError("refused")
+                await asyncio.Event().wait()
+            return await super().send_raw(method, params, session_id)
+
+    monkeypatch.setattr(daemon, "CLOSE_TABS_STEP_TIMEOUT", 0.05)
+
+    async def run():
+        d, keeper = daemon.Daemon(), daemon.Daemon()
+        d.cdp = keeper.cdp = _RefuseAndHangCDP([_page("opener"), _page("popup", "opener")])
+        d.opened_targets.add("opener")
+        await _shut_down(d)
+        return await keeper.handle({"meta": "keep_tab", "target_id": "opener"})
+
+    assert "being closed" in asyncio.run(run())["error"]
+
+
+@pytest.mark.parametrize("remote_id", [None, "remote-browser-id"])
+def test_create_target_rejects_for_tab_except_in_a_cloud_browser(monkeypatch, remote_id):
+    """Only a local shutdown has to trace the tab's pop-ups."""
+    monkeypatch.setattr(daemon, "REMOTE_ID", remote_id)
     d = daemon.Daemon()
     d.cdp = _AttachCDP()
 
     response = asyncio.run(d.handle({"method": "Target.createTarget", "params": {"forTab": True}}))
 
-    assert "forTab" in response["error"]
-    assert d.cdp.calls == []
+    if remote_id:
+        assert response == {"result": {"targetId": "created-1"}}
+    else:
+        assert "forTab" in response["error"]
+        assert d.cdp.calls == []
 
 
 @pytest.mark.parametrize("lost_connection", [False, True])
