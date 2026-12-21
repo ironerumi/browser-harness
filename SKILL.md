@@ -32,9 +32,10 @@ PY
   `current_tab()` and `list_tabs()` and use `switch_tab()` to reuse a matching
   tab. Do not leave duplicate tabs on the same URL or close tabs you did not
   create.
-- At task completion, close tabs created for the task that are no longer needed.
-  Keep a tab open if the user needs to see it, it is needed for a known follow-up,
-  or closing it could discard unsaved work or other important state.
+- At task end, call `keep_tab()` on each tab the user or a later step still needs,
+  or that holds unsaved work, then run `browser-harness --reload` under the same
+  `BU_NAME`. It closes every other tab you opened, with its pop-ups. So do 20 idle
+  minutes (`BH_IDLE_TIMEOUT` seconds; `0` disables).
 - `new_tab()` and `switch_tab()` attach and move the horse marker without
   changing Chrome's visible tab. Screenshots and normal CDP input work in the
   background. Never call `activate_tab(target)` automatically: it brings Chrome
@@ -48,7 +49,6 @@ PY
   another Allow prompt.
 - Set `BH_TAB_MARKER=0` before starting the daemon to leave page titles unchanged.
   The horse marker remains enabled by default.
-- Daemons exit cleanly after 20 minutes of IPC inactivity (`BH_IDLE_TIMEOUT` seconds; set `BH_IDLE_TIMEOUT=0` to disable) and restart automatically on the next call unless `BH_REQUIRE_EXISTING_DAEMON=1` is set.
 - A timeout or page that pauses while hidden is not permission to foreground
   Chrome. Keep using background CDP operations. For a focus-gated page,
   temporarily call `cdp("Emulation.setFocusEmulationEnabled", enabled=True)`,
