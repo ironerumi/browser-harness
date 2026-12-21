@@ -846,6 +846,27 @@ def test_one_failed_close_does_not_stop_the_rest(quiet_serve):
     assert any("simulated close failure" in message for message in quiet_serve)
 
 
+def test_unusable_config_dir_does_not_stop_the_closing(monkeypatch, quiet_serve):
+    """Without a readable mark directory nothing can be marked as kept."""
+    def unusable():
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(daemon.paths, "config_dir", unusable)
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _AttachCDP([_page("a")])
+        d.opened_targets.add("a")
+        kept = await d.handle({"meta": "keep_tab", "target_id": "a"})
+        await _shut_down(d)
+        return d, kept
+
+    d, kept = asyncio.run(run())
+
+    assert "read-only" in kept["error"]
+    assert d.cdp.closed == ["a"]
+
+
 def test_shutdown_closes_a_tab_still_being_created(quiet_serve):
     """A caller cancelled mid-creation must not leave an untracked tab behind."""
     class _SlowCreateCDP(_AttachCDP):

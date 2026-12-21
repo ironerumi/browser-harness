@@ -434,6 +434,14 @@ def harness_opened_inspect():
         return False
 
 
+def is_kept_tab(target_id):
+    """True when keep_tab() marked the tab, through this daemon or another"""
+    try:
+        return paths.kept_tab_marker(target_id).exists()
+    except OSError:
+        return False
+
+
 def is_reusable_new_tab_page(t):
     """The browser's own New Tab Page, ex: from a fresh launch"""
     return t["type"] == "page" and t.get("url", "").startswith(
@@ -612,7 +620,7 @@ class Daemon:
         a tab on the way there is kept."""
         seen = set()
         while target_id and target_id not in seen:
-            if paths.kept_tab_marker(target_id).exists():
+            if is_kept_tab(target_id):
                 return False
             if target_id in self.opened_targets:
                 return True
@@ -856,9 +864,14 @@ class Daemon:
             target_id = req.get("target_id") or self.target_id
             if not target_id:
                 return {"error": "not_attached"}
+            # Check that the tab exists before marking it, so a mistyped ID leaves no
+            # mark, and again after: another daemon may have been closing it.
             try:
                 await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id})
-                paths.kept_tab_marker(target_id).touch()
+                marker = paths.kept_tab_marker(target_id)
+                paths.ensure_private_dir(marker.parent)
+                marker.touch()
+                await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id})
             except Exception as e:
                 return {"error": f"keep_tab {target_id}: {e}"}
             return {"target_id": target_id}
@@ -1056,7 +1069,10 @@ async def serve(d, idle_timeout=_UNSET):
         elif d.cdp and not REMOTE_ID:
             async with d._session_state_lock:
                 async with d._dedicated_target_lock:
-                    await d.close_opened_tabs()
+                    try:
+                        await d.close_opened_tabs()
+                    except Exception as e:
+                        log(f"close opened tabs on shutdown: {e!r}")
         ipc.cleanup_endpoint(NAME)
 
 

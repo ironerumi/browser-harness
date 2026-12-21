@@ -36,7 +36,7 @@ def inspect_marker() -> Path:
 
 def kept_tab_marker(target_id: str) -> Path:
     """Marker of a tab kept with keep_tab(), shared by every daemon"""
-    return ensure_private_dir(config_dir() / "kept-tabs") / target_id
+    return config_dir() / "kept-tabs" / target_id
 
 
 def runtime_dir() -> Path:
