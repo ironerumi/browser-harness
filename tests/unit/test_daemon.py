@@ -931,7 +931,7 @@ def test_keep_tab_rejects_a_target_that_is_not_a_page(kept_tabs):
 
 
 def test_keep_tab_fails_for_a_tab_chrome_ends_with_the_daemon(kept_tabs):
-    """Through any daemon: neither target outlives the session that made it."""
+    """Through any daemon: the context does not outlive the session that made it."""
     class _ContextCDP(_AttachCDP):
         async def send_raw(self, method, params=None, session_id=None):
             if method == "Target.createBrowserContext":
@@ -942,10 +942,31 @@ def test_keep_tab_fails_for_a_tab_chrome_ends_with_the_daemon(kept_tabs):
         d, keeper = daemon.Daemon(), daemon.Daemon()
         d.cdp = keeper.cdp = _ContextCDP([{**_page("in-context"), "browserContextId": "disposable"}])
         await d.handle({"method": "Target.createBrowserContext", "params": {"disposeOnDetach": True}})
-        await d.handle({"method": "Target.createTarget", "params": {"hidden": True}})
-        return [await keeper.handle({"meta": "keep_tab", "target_id": t}) for t in ("in-context", "created-1")]
+        return await keeper.handle({"meta": "keep_tab", "target_id": "in-context"})
 
-    assert all("ends with its daemon" in answer["error"] for answer in asyncio.run(run()))
+    assert "ends with its daemon" in asyncio.run(run())["error"]
+
+
+@posix_permissions
+def test_disposable_context_fails_when_it_cannot_be_recorded(kept_tabs, tmp_path):
+    """Otherwise a later keep_tab() could promise to preserve one of its tabs."""
+    class _ContextCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            await super().send_raw(method, params, session_id)
+            return {"browserContextId": "disposable"}
+
+    d = daemon.Daemon()
+    d.cdp = _ContextCDP()
+    tmp_path.chmod(0o500)
+    try:
+        response = asyncio.run(d.handle(
+            {"method": "Target.createBrowserContext", "params": {"disposeOnDetach": True}}
+        ))
+    finally:
+        tmp_path.chmod(0o700)
+
+    assert "cannot record" in response["error"]
+    assert d.cdp.calls[-1][:2] == ("Target.disposeBrowserContext", {"browserContextId": "disposable"})
 
 
 def test_refused_opener_stays_claimed_until_its_popups_close(quiet_serve, kept_tabs):

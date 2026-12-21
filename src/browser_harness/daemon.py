@@ -466,7 +466,10 @@ def claim_for_closing(target_id):
 
 
 def is_claimed(target_id):
-    return paths.kept_tab_marker(target_id).is_dir()
+    try:
+        return paths.kept_tab_marker(target_id).is_dir()
+    except OSError:
+        return False
 
 
 def release_claim(target_id):
@@ -626,8 +629,6 @@ class Daemon:
         async def create():
             result = await self.cdp.send_raw("Target.createTarget", params)
             self.opened_targets.add(result["targetId"])
-            if params.get("hidden"):  # Chrome ends it with this session
-                claim_for_closing(result["targetId"])
             return result
         task = asyncio.create_task(create())
         self._creating_tabs.add(task)
@@ -950,7 +951,7 @@ class Daemon:
             # mark, and again after: another daemon may just have closed it.
             try:
                 info = (await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id}))["targetInfo"]
-                if info["type"] != "page":
+                if info["type"] != "page":  # also Chrome's hidden targets, which end with their session
                     return {"error": f"keep_tab {target_id}: not a page target but {info['type']!r}"}
                 context = info.get("browserContextId")
                 if (context and is_claimed(context)) or not mark_kept(target_id):
@@ -1028,10 +1029,15 @@ class Daemon:
                     return {"error": "Target.createTarget: forTab is not supported, use the page target"}
                 return {"result": await self._create_tab(params)}
             result = await self._send_in_session(method, params, sid)
-            if method == "Target.createBrowserContext" and params.get("disposeOnDetach"):
-                # Chrome ends every tab in it with this session. The claim is never
-                # released: the context outlives the last step of the shutdown.
-                claim_for_closing(result["browserContextId"])
+            if method == "Target.createBrowserContext" and params.get("disposeOnDetach") and not REMOTE_ID:
+                # Chrome ends every tab in it with this session. The claim makes
+                # keep_tab() refuse them, and is never released: the context
+                # outlives the last step of the shutdown.
+                context = result["browserContextId"]
+                claim_for_closing(context)
+                if not is_claimed(context):
+                    await self.cdp.send_raw("Target.disposeBrowserContext", {"browserContextId": context})
+                    return {"error": f"{method}: cannot record in {paths.config_dir()} that its tabs end with the daemon"}
             return {"result": result}
         except Exception as e:
             msg = str(e)
