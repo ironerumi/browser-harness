@@ -870,8 +870,9 @@ class Daemon:
             if not target_id:
                 return {"error": "not_attached"}
             try:
-                info = (await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id}))["targetInfo"]
+                # Contexts first: one disposed in between then fails the tab lookup.
                 contexts = (await self.cdp.send_raw("Target.getBrowserContexts"))["browserContextIds"]
+                info = (await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id}))["targetInfo"]
             except Exception as e:
                 return {"error": f"keep_tab {target_id}: {e}"}
             if info["type"] != "page":  # also Chrome's hidden targets, which end with their session
