@@ -917,6 +917,47 @@ def test_keep_tab_fails_once_a_daemon_is_closing_the_tab(quiet_serve, kept_tabs)
     assert list(kept_tabs.iterdir()) == []
 
 
+def test_unanswered_close_still_refuses_a_later_keep(monkeypatch, quiet_serve):
+    """Chrome may yet act on the close, so a keep must not report success."""
+    class _SilentCloseCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.closeTarget":
+                await asyncio.Event().wait()
+            return await super().send_raw(method, params, session_id)
+
+    monkeypatch.setattr(daemon, "CLOSE_TABS_STEP_TIMEOUT", 0.05)
+
+    async def run():
+        d, keeper = daemon.Daemon(), daemon.Daemon()
+        d.cdp = keeper.cdp = _SilentCloseCDP([_page("a")])
+        d.opened_targets.add("a")
+        await _shut_down(d)
+        return await keeper.handle({"meta": "keep_tab", "target_id": "a"})
+
+    assert "being closed" in asyncio.run(run())["error"]
+
+
+def test_shutdown_closes_a_tab_created_during_the_last_listing(quiet_serve):
+    class _CreateDuringListingCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            result = await super().send_raw(method, params, session_id)
+            if method == "Target.getTargets" and not self.created:
+                snapshot = {"targetInfos": list(self.targets)}
+                await self.daemon._create_tab({"url": "about:blank"})
+                return snapshot
+            return result
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _CreateDuringListingCDP()
+        d.cdp.daemon = d
+        d.opened_targets.add("already-gone")
+        await _shut_down(d)
+        return d
+
+    assert asyncio.run(run()).cdp.closed == ["created-1"]
+
+
 def test_leftover_claim_does_not_block_the_closing(quiet_serve, kept_tabs):
     async def run():
         d = daemon.Daemon()

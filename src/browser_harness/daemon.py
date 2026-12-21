@@ -680,6 +680,9 @@ class Daemon:
                 self.cdp.send_raw("Target.closeTarget", {"targetId": target_id}),
                 timeout=CLOSE_TABS_STEP_TIMEOUT,
             )
+        except asyncio.TimeoutError:
+            # Chrome may still act on it, so the claim stays: a keep_tab() must fail.
+            log(f"close tab {target_id} on shutdown: no answer")
         except Exception as e:
             log(f"close tab {target_id} on shutdown: {e!r}")
             self._claimed_tabs.discard(target_id)
@@ -696,6 +699,7 @@ class Daemon:
         tried = set()
         gone_by = 0
         while self.opened_targets or self._creating_tabs:
+            opened_before = len(self.opened_targets)
             listed = await self._list_tabs() if self.opened_targets else []
             candidates = [*self.opened_targets, *self.openers] if listed is None else listed
             fresh = [t for t in candidates if t not in tried and self._claim_tab(t)]
@@ -703,14 +707,17 @@ class Daemon:
                 tried.update(fresh)
                 await asyncio.gather(*(self._close_claimed_tab(t) for t in fresh))
                 gone_by = loop.time() + CLOSE_TABS_STEP_TIMEOUT
+            elif len(self.opened_targets) != opened_before:
+                continue  # created during the listing, which may miss it
             elif self._creating_tabs:
                 await asyncio.wait(set(self._creating_tabs), return_when=asyncio.FIRST_COMPLETED)
             elif self._claimed_tabs.intersection(listed or []) and loop.time() < gone_by:
                 await asyncio.sleep(0.05)  # Chrome confirms a close before the tab is gone
             else:
                 break
-        for target_id in self._claimed_tabs:
-            release_claim(target_id)
+        if self._claimed_tabs and listed is not None:
+            for target_id in self._claimed_tabs.difference(listed):
+                release_claim(target_id)
 
     async def _enable_default_domains(self, session_id):
         """Enable Page/DOM/Runtime/Network on a CDP session.
