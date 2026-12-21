@@ -505,6 +505,7 @@ class Daemon:
         self.openers = {}  # pop-up target ID -> ID of the tab that opened it
         self._creating_tabs = set()
         self._claimed_tabs = set()  # tabs this shutdown is closing
+        self._refused_tabs = set()  # those of them Chrome refused to close
         self._discovery_session = None
         self._detached = {}  # session ID -> future resolved when it detaches
         self._session_state_lock = asyncio.Lock()
@@ -665,8 +666,11 @@ class Daemon:
     async def _list_tabs(self):
         """IDs of the open tabs, or None when Chrome does not answer."""
         try:
+            # Without a filter of its own the listing takes the client's last
+            # setDiscoverTargets filter, which may leave pages out.
             targets = (await asyncio.wait_for(
-                self.cdp.send_raw("Target.getTargets"), timeout=CLOSE_TABS_STEP_TIMEOUT
+                self.cdp.send_raw("Target.getTargets", {"filter": [{"type": "page"}]}),
+                timeout=CLOSE_TABS_STEP_TIMEOUT,
             ))["targetInfos"]
         except Exception as e:
             log(f"list tabs on shutdown: {e!r}")
@@ -681,10 +685,10 @@ class Daemon:
                 timeout=CLOSE_TABS_STEP_TIMEOUT,
             )
         except RuntimeError as e:
-            # Chrome's own refusal: the tab stays open and can be kept again.
+            # Chrome's own refusal: the tab stays open and can be kept again, once
+            # its pop-ups are closed too.
             log(f"close tab {target_id} on shutdown: {e!r}")
-            self._claimed_tabs.discard(target_id)
-            release_claim(target_id)
+            self._refused_tabs.add(target_id)
         except Exception as e:
             # No answer or a lost connection: Chrome may still act on the close, so
             # the claim stays and a later keep_tab() fails.
@@ -713,13 +717,13 @@ class Daemon:
                 continue  # created during the listing, which may miss it
             elif self._creating_tabs:
                 await asyncio.wait(set(self._creating_tabs), return_when=asyncio.FIRST_COMPLETED)
-            elif self._claimed_tabs.intersection(listed or []) and loop.time() < gone_by:
+            elif (self._claimed_tabs - self._refused_tabs).intersection(listed or []) and loop.time() < gone_by:
                 await asyncio.sleep(0.05)  # Chrome confirms a close before the tab is gone
             else:
                 break
-        if self._claimed_tabs and listed is not None:
-            for target_id in self._claimed_tabs.difference(listed):
-                release_claim(target_id)
+        gone = self._claimed_tabs.difference(listed) if self._claimed_tabs and listed is not None else set()
+        for target_id in gone | self._refused_tabs:
+            release_claim(target_id)
 
     async def _enable_default_domains(self, session_id):
         """Enable Page/DOM/Runtime/Network on a CDP session.
@@ -930,7 +934,9 @@ class Daemon:
             # Check that the tab exists before marking it, so a mistyped ID leaves no
             # mark, and again after: another daemon may just have closed it.
             try:
-                await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id})
+                info = (await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id}))["targetInfo"]
+                if info["type"] != "page":
+                    return {"error": f"keep_tab {target_id}: not a page target but {info['type']!r}"}
                 if not mark_kept(target_id):
                     return {"error": f"keep_tab {target_id}: the tab is being closed"}
                 await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id})

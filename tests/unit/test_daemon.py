@@ -444,6 +444,8 @@ class _AttachCDP(_FakeCDP):
             return {"targetId": tid}
         if method == "Target.attachToTarget":
             return {"sessionId": f"session-for-{params['targetId']}"}
+        if method == "Target.getTargetInfo":
+            return {"targetInfo": next(t for t in self.targets if t["targetId"] == params["targetId"])}
         if method == "Target.closeTarget":
             self.closed.append(params["targetId"])
             self.targets = [t for t in self.targets if t["targetId"] != params["targetId"]]
@@ -915,6 +917,42 @@ def test_keep_tab_fails_once_a_daemon_is_closing_the_tab(quiet_serve, kept_tabs)
     assert "being closed" in d.cdp.answer["error"]
     assert sorted(d.cdp.closed) == ["opener", "popup"]
     assert list(kept_tabs.iterdir()) == []
+
+
+def test_keep_tab_rejects_a_target_that_is_not_a_page(kept_tabs):
+    """Shutdown closes pages, so a mark on their "tab" target would do nothing."""
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP([{**_page("tab-target"), "type": "tab"}])
+
+    response = asyncio.run(d.handle({"meta": "keep_tab", "target_id": "tab-target"}))
+
+    assert "not a page target" in response["error"]
+    assert not kept_tabs.exists()
+
+
+def test_refused_opener_stays_claimed_until_its_popups_close(quiet_serve, kept_tabs):
+    class _RefuseOpenerCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.closeTarget" and params["targetId"] == "opener":
+                raise RuntimeError("refused")
+            if method == "Target.closeTarget":
+                await asyncio.sleep(0)  # let the refusal arrive first
+                self.during = await self.keeper.handle({"meta": "keep_tab", "target_id": "opener"})
+            return await super().send_raw(method, params, session_id)
+
+    async def run():
+        d, keeper = daemon.Daemon(), daemon.Daemon()
+        d.cdp = _RefuseOpenerCDP([_page("opener"), _page("popup", "opener")])
+        d.cdp.keeper, keeper.cdp = keeper, d.cdp
+        d.opened_targets.add("opener")
+        await _shut_down(d)
+        return d.cdp, await keeper.handle({"meta": "keep_tab", "target_id": "opener"})
+
+    browser, after = asyncio.run(run())
+
+    assert "being closed" in browser.during["error"]
+    assert browser.closed == ["popup"]
+    assert after == {"target_id": "opener"}
 
 
 def test_create_target_rejects_for_tab():
