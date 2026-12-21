@@ -12,6 +12,8 @@ switch_tab(tid)                       # attach harness, move the horse marker
 activate_tab(tid)                     # optional: explicitly show it in Chrome
 print(current_tab())
 print(page_info())
+keep_tab(tid)                         # optional: leave it open at shutdown; fails on a tab
+                                      # this daemon did not open, such as a reused blank one
 ```
 
 What CDP is good at:

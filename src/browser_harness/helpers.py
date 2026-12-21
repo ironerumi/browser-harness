@@ -464,6 +464,16 @@ def close_tab(target=None):
         target_id = current_tab()["targetId"]
     cdp("Target.closeTarget", targetId=target_id)
 
+def keep_tab(target=None):
+    """Leave a tab this daemon opened, and its pop-ups, open when the daemon shuts down.
+    If `target` is omitted, keeps the currently attached tab. Accepts what
+    close_tab() accepts; only close_tab() or the user closes a kept tab.
+    Not for Browser Use Cloud: that browser stops with its daemon."""
+    target_id = _target_id(target)
+    if target is not None and not target_id:
+        raise ValueError(f"keep_tab: no target id in {target!r}")
+    return _send({"meta": "keep_tab", "target_id": target_id})["target_id"]
+
 
 def ensure_real_tab():
     """Switch to a real user tab if current is chrome:// / internal / stale."""

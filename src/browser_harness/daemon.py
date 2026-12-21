@@ -127,6 +127,8 @@ TOGGLE_BOOT_GRACE = 12
 # Cancellation should make an in-flight CDP call finish immediately. Keep the
 # drain bounded anyway so shutdown fails closed if a client ignores cancellation.
 RECOVERY_CANCEL_DRAIN_TIMEOUT = 2
+# Limit for listing, and for closing, tabs on shutdown.
+CLOSE_TABS_STEP_TIMEOUT = 2
 # Exit cleanly after this many seconds with no IPC activity so per-task named
 # daemons do not accumulate forever. Matches automation-browser's 20m idle window.
 DEFAULT_IDLE_TIMEOUT = 1200
@@ -458,6 +460,12 @@ class Daemon:
         self.target_id = None
         self.dedicated_target_id = None
         self._dedicated_target_lock = asyncio.Lock()
+        self.opened_targets = set()  # tabs created through this daemon
+        self.openers = {}  # pop-up target ID -> ID of the tab that opened it
+        self._creating_tabs = set()
+        self.kept_targets = set()  # tabs marked with keep_tab()
+        self._discovery_session = None
+        self._detached = {}  # session ID -> future resolved when it detaches
         self._session_state_lock = asyncio.Lock()
         self._active_recoveries = 0
         self._recovery_tasks = set()
@@ -494,9 +502,7 @@ class Daemon:
                     pages_by_id = {t["targetId"]: t for t in refreshed if t["type"] == "page"}
                     page = pages_by_id.get(self.target_id) or pages_by_id.get(self.dedicated_target_id)
                     if page is None:
-                        tid = (await self.cdp.send_raw(
-                            "Target.createTarget", {"url": "about:blank", "background": True}
-                        ))["targetId"]
+                        tid = (await self._create_tab({"url": "about:blank", "background": True}))["targetId"]
                         self.dedicated_target_id = tid
                         log(f"named daemon {NAME}: created dedicated tab ({tid})")
                         page = {"targetId": tid, "url": "about:blank", "type": "page"}
@@ -529,9 +535,7 @@ class Daemon:
                 take_over = inspect_tabs[0]["targetId"]
         if not pages:
             # No usable pages - create one instead of attaching to omnibox popup.
-            tid = (await self.cdp.send_raw(
-                "Target.createTarget", {"url": "about:blank", "background": True}
-            ))["targetId"]
+            tid = (await self._create_tab({"url": "about:blank", "background": True}))["targetId"]
             log(f"no real pages found, created about:blank ({tid})")
             pages = [{"targetId": tid, "url": "about:blank", "type": "page"}]
         self.session = (await self.cdp.send_raw(
@@ -567,6 +571,97 @@ class Daemon:
             paths.inspect_marker().unlink()
         except OSError:
             pass
+
+    async def _create_tab(self, params):
+        """Target.createTarget that records the new tab as opened by this daemon.
+
+        Shielded: a caller cancelled by shutdown must not lose the ID of a tab
+        Chrome is already creating. close_opened_tabs() waits for these tasks."""
+        async def create():
+            result = await self.cdp.send_raw("Target.createTarget", params)
+            self.opened_targets.add(result["targetId"])
+            return result
+        task = asyncio.create_task(create())
+        self._creating_tabs.add(task)
+        task.add_done_callback(self._creating_tabs.discard)
+        return await asyncio.shield(task)
+
+    async def _track_openers(self):
+        """Watch which tab opens each pop-up: Chrome drops a pop-up's openerId
+        once its opener closes, so the tab list at shutdown is not enough.
+
+        Uses a browser session of its own, so these events stay out of the
+        buffer behind drain_events() and a client's own discovery is unaffected."""
+        try:
+            self._discovery_session = (await self.cdp.send_raw("Target.attachToBrowserTarget"))["sessionId"]
+            await self.cdp.send_raw(
+                "Target.setDiscoverTargets", {"discover": True}, session_id=self._discovery_session
+            )
+        except Exception as e:
+            log(f"track pop-up openers: {e}")
+
+    def _record_openers(self, targets):
+        for t in targets:
+            if t.get("openerId"):
+                self.openers.setdefault(t["targetId"], t["openerId"])
+
+    def _is_ours(self, target_id):
+        """True for a tab this daemon opened, or a pop-up descending from one."""
+        while target_id and target_id not in self.opened_targets:
+            target_id = self.openers.get(target_id)
+        return bool(target_id)
+
+    def _is_kept(self, target_id):
+        """True when the tab, or one it descends from, is marked with keep_tab()."""
+        while target_id and target_id not in self.kept_targets:
+            target_id = self.openers.get(target_id)
+        return bool(target_id)
+
+    async def _list_tabs(self):
+        """IDs of the open tabs, or None when Chrome does not answer."""
+        try:
+            # Without a filter of its own the listing takes the client's last
+            # setDiscoverTargets filter, which may leave pages out.
+            targets = (await asyncio.wait_for(
+                self.cdp.send_raw("Target.getTargets", {"filter": [{"type": "page"}]}),
+                timeout=CLOSE_TABS_STEP_TIMEOUT,
+            ))["targetInfos"]
+        except Exception as e:
+            log(f"list tabs on shutdown: {e!r}")
+            return None
+        self._record_openers(targets)
+        return [t["targetId"] for t in targets if t["type"] == "page"]
+
+    async def _close_tab(self, target_id):
+        try:
+            await asyncio.wait_for(
+                self.cdp.send_raw("Target.closeTarget", {"targetId": target_id}),
+                timeout=CLOSE_TABS_STEP_TIMEOUT,
+            )
+        except Exception as e:
+            log(f"close tab {target_id} on shutdown: {e!r}")
+
+    async def close_opened_tabs(self):
+        """Close every tab this daemon opened and their pop-ups, except kept ones.
+
+        Repeats until a listing shows nothing new, since a page can open a pop-up
+        while the tabs close. The wait for tabs still being created has no limit
+        of its own: it ends with Chrome's answer, a lost connection, or the
+        SIGTERM restart_daemon() sends after 15s."""
+        tried = set()
+        while self.opened_targets or self._creating_tabs:
+            opened_before = len(self.opened_targets)
+            listed = await self._list_tabs() if self.opened_targets else []
+            if listed is None:
+                listed = [*self.opened_targets, *self.openers]
+            fresh = [t for t in listed if t not in tried and self._is_ours(t) and not self._is_kept(t)]
+            if fresh:
+                tried.update(fresh)
+                await asyncio.gather(*(self._close_tab(t) for t in fresh))
+            elif self._creating_tabs:
+                await asyncio.wait(set(self._creating_tabs), return_when=asyncio.FIRST_COMPLETED)
+            elif len(self.opened_targets) == opened_before:
+                break  # else a tab was created during the listing, which may miss it
 
     async def _enable_default_domains(self, session_id):
         """Enable Page/DOM/Runtime/Network on a CDP session.
@@ -653,12 +748,35 @@ class Daemon:
             timeout=2,
         )))
 
+    async def _send_in_session(self, method, params, session_id):
+        """send_raw that fails once its session detaches.
+
+        Chrome never answers a request whose tab closes under it, and one
+        unanswered request would hold off the idle shutdown for good."""
+        if not session_id:
+            return await self.cdp.send_raw(method, params, session_id=session_id)
+        detached = self._detached.setdefault(session_id, asyncio.get_running_loop().create_future())
+        request = asyncio.ensure_future(self.cdp.send_raw(method, params, session_id=session_id))
+        try:
+            await asyncio.wait({request, detached}, return_when=asyncio.FIRST_COMPLETED)
+            if request.done():
+                return request.result()
+        finally:
+            request.cancel()
+        # Not worded as a stale session: the request may have taken effect (a
+        # click that closed its own tab), so handle() must not replay it.
+        raise RuntimeError(f"tab closed or detached before {method} was answered")
+
     def _record_event(self, method, params, session_id=None):
         self.events.append({"method": method, "params": params, "session_id": session_id})
         if method == "Page.javascriptDialogOpening":
             self.dialog = params
         elif method == "Page.javascriptDialogClosed":
             self.dialog = None
+        elif method == "Target.detachedFromTarget":
+            detached = self._detached.pop(params.get("sessionId"), None)
+            if detached:
+                detached.set_result(None)
         elif method in ("Page.loadEventFired", "Page.domContentEventFired"):
             self._schedule_tab_marker(self.session)
 
@@ -689,9 +807,15 @@ class Daemon:
         await self.attach_first_page()
         orig = self.cdp._event_registry.handle_event
         async def tap(method, params, session_id=None):
+            if session_id and session_id == self._discovery_session:
+                if method == "Target.targetCreated":
+                    self._record_openers([params["targetInfo"]])
+                return True
             self._record_event(method, params, session_id)
             return await orig(method, params, session_id)
         self.cdp._event_registry.handle_event = tap
+        if not REMOTE_ID:
+            await self._track_openers()
 
     async def handle(self, req):
         # Token guard for Windows TCP loopback: any local process can otherwise
@@ -739,6 +863,30 @@ class Daemon:
                     "url": info.get("url") or "",
                 }
             return {"target_id": self.target_id, "session_id": self.session, "page": page}
+        if meta == "keep_tab":
+            if REMOTE_ID:
+                return {"error": "keep_tab: a cloud browser stops with its daemon, so its tabs cannot be kept"}
+            target_id = req.get("target_id") or self.target_id
+            if not target_id:
+                return {"error": "not_attached"}
+            try:
+                # Contexts first: one disposed in between then fails the tab lookup.
+                contexts = (await self.cdp.send_raw("Target.getBrowserContexts"))["browserContextIds"]
+                info = (await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id}))["targetInfo"]
+            except Exception as e:
+                return {"error": f"keep_tab {target_id}: {e}"}
+            if info["type"] != "page":  # also Chrome's hidden targets, which end with their session
+                return {"error": f"keep_tab {target_id}: not a page target but {info['type']!r}"}
+            self._record_openers([info])
+            if not self._is_ours(target_id):
+                return {"error": f"keep_tab {target_id}: daemon {NAME!r} did not open this tab and will not close it; "
+                                 "if another daemon opened it, keep it under that BU_NAME"}
+            if info.get("browserContextId") in contexts:  # only those made over CDP are listed
+                return {"error": f"keep_tab {target_id}: its browser context can end with the daemon that created it"}
+            if self._shutting_down:
+                return {"error": "daemon is shutting down"}
+            self.kept_targets.add(target_id)
+            return {"target_id": target_id}
         if meta == "set_session":
             async with self._session_state_lock:
                 old_session = self.session
@@ -799,7 +947,15 @@ class Daemon:
         # For everything else, explicit session in req wins; else default.
         sid = None if method.startswith("Target.") else (req.get("session_id") or self.session)
         try:
-            return {"result": await self.cdp.send_raw(method, params, session_id=sid)}
+            if method == "Target.createTarget":
+                if self._shutting_down:
+                    return {"error": "daemon is shutting down"}
+                if params.get("forTab") and not REMOTE_ID:
+                    # Chrome names no link from a "tab" target to its page, so the
+                    # pop-ups of such a tab could not be closed on shutdown.
+                    return {"error": "Target.createTarget: forTab is not supported, use the page target"}
+                return {"result": await self._create_tab(params)}
+            return {"result": await self._send_in_session(method, params, sid)}
         except Exception as e:
             msg = str(e)
             if "Session with given id not found" in msg and sid:
@@ -831,8 +987,8 @@ class Daemon:
                     # user deliberately switched tabs while this request waited.
                     if replacement_session:
                         try:
-                            return {"result": await self.cdp.send_raw(
-                                method, params, session_id=replacement_session
+                            return {"result": await self._send_in_session(
+                                method, params, replacement_session
                             )}
                         except Exception as retry_error:
                             return {"error": str(retry_error)}
@@ -919,24 +1075,20 @@ async def serve(d, idle_timeout=_UNSET):
         # Establish the same recovery barrier before touching owned targets.
         d._shutting_down = True
         recoveries_drained = await d._cancel_and_drain_recoveries()
-        # Named non-cloud daemons create one dedicated background tab. Shutdown
-        # has blocked new recovery and drained active recovery before setting
-        # d.stop (or finalization established the barrier after a server crash).
-        # Take the same locks, in the same order as recovery, so cleanup closes
-        # exactly the final daemon-owned target and never races creation.
-        if recoveries_drained:
+        # Shutdown has blocked new recovery and drained active recovery before
+        # setting d.stop (or finalization established the barrier after a server
+        # crash). Take the same locks, in the same order as recovery, so cleanup
+        # never races the creation of a replacement tab. A cloud browser stops
+        # with its daemon, so its tabs need no closing.
+        if not recoveries_drained:
+            log("skip tab cleanup: stale-session recovery did not stop")
+        elif d.cdp and not REMOTE_ID:
             async with d._session_state_lock:
                 async with d._dedicated_target_lock:
-                    if d.dedicated_target_id and d.cdp:
-                        try:
-                            await d.cdp.send_raw(
-                                "Target.closeTarget", {"targetId": d.dedicated_target_id}
-                            )
-                            d.dedicated_target_id = None
-                        except Exception as e:
-                            log(f"close dedicated tab on shutdown: {e}")
-        else:
-            log("skip dedicated-tab cleanup: stale-session recovery did not stop")
+                    try:
+                        await d.close_opened_tabs()
+                    except Exception as e:
+                        log(f"close opened tabs on shutdown: {e!r}")
         ipc.cleanup_endpoint(NAME)
 
 

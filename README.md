@@ -64,9 +64,16 @@ Set `BH_IDLE_TIMEOUT` before starting the daemon to change the interval in secon
 non-finite values are logged and fall back to the default.
 
 IPC requests reset the interval; in-flight requests are never interrupted by
-the idle watchdog. Idle exit uses normal shutdown cleanup: closing daemon-owned
-dedicated tabs, removing the IPC endpoint and PID file, and stopping remote cloud
-browsers. Ordinary CLI calls auto-start a daemon again as needed;
+the idle watchdog. Idle exit uses normal shutdown cleanup: closing every tab the
+daemon opened and the pop-ups those tabs opened, removing the IPC endpoint and PID
+file, and stopping remote cloud browsers. `browser-harness --reload` runs the same
+cleanup at once. Tabs the daemon only attached to stay open, and so does a tab
+marked with `keep_tab()`, with its pop-ups, until someone closes it. `keep_tab()`
+fails on a tab its daemon did not open: only the daemon that opened a tab closes it,
+so keep it under that `BU_NAME`. It also fails in a cloud browser and in a browser
+context made with `Target.createBrowserContext`, since both can end with their daemon.
+
+Ordinary CLI calls auto-start a daemon again as needed;
 `BH_REQUIRE_EXISTING_DAEMON=1` instead fails if it has exited.
 
 ## Compared with other browser tools

@@ -430,6 +430,7 @@ class _AttachCDP(_FakeCDP):
         self.created = 0
         self.closed = []
         self.fail_method = fail_method
+        self.contexts = []
 
     async def send_raw(self, method, params=None, session_id=None):
         self.calls.append((method, params, session_id))
@@ -444,8 +445,13 @@ class _AttachCDP(_FakeCDP):
             return {"targetId": tid}
         if method == "Target.attachToTarget":
             return {"sessionId": f"session-for-{params['targetId']}"}
+        if method == "Target.getBrowserContexts":
+            return {"browserContextIds": self.contexts}
+        if method == "Target.getTargetInfo":
+            return {"targetInfo": next(t for t in self.targets if t["targetId"] == params["targetId"])}
         if method == "Target.closeTarget":
             self.closed.append(params["targetId"])
+            self.targets = [t for t in self.targets if t["targetId"] != params["targetId"]]
         return {}
 
 
@@ -658,32 +664,355 @@ def test_named_local_attach_cleans_inspect_tabs_before_return(monkeypatch):
     assert d.cdp.closed == ["inspect-tab"]
 
 
-def test_shutdown_closes_only_the_daemon_owned_tab(monkeypatch):
-    """Run cleanup closes the daemon-created tab without touching a user tab."""
-    d = daemon.Daemon()
-    d.cdp = _AttachCDP()
+def _page(target_id, opener=None):
+    page = {"targetId": target_id, "url": "https://example.com/", "type": "page"}
+    return {**page, "openerId": opener} if opener else page
 
-    async def start():
-        d.dedicated_target_id = "daemon-tab"
-        d.target_id = "user-selected-tab"
-        d.stop = asyncio.Event()
-        d.stop.set()
 
+async def _shut_down(d):
+    """Run serve()'s shutdown path on a daemon that was told to stop."""
+    d.stop = asyncio.Event()
+    d.stop.set()
+    await daemon.serve(d, idle_timeout=None)
+
+
+@pytest.fixture
+def quiet_serve(monkeypatch):
+    """Stub serve()'s IPC endpoint; returns the messages it logs."""
     async def wait_forever(*_args):
         await asyncio.Event().wait()
 
-    d.start = start
-    monkeypatch.setattr(daemon, "Daemon", lambda: d)
+    messages = []
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
     monkeypatch.setattr(daemon.ipc, "serve", wait_forever)
     monkeypatch.setattr(daemon.ipc, "sock_addr", lambda _name: "test-socket")
     monkeypatch.setattr(daemon.ipc, "cleanup_endpoint", lambda _name: None)
+    monkeypatch.setattr(daemon, "log", messages.append)
+    return messages
+
+
+def test_shutdown_closes_opened_tabs_and_their_popups_only(quiet_serve):
+    """Every created tab and descending pop-up closes; attached tabs stay."""
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _AttachCDP([_page("user-tab"), _page("user-popup", "user-tab")])
+        d.target_id = "user-tab"
+        for _ in range(2):
+            await d.handle({"method": "Target.createTarget", "params": {"url": "about:blank"}})
+        d.cdp.targets += [_page("popup", "created-1"), _page("nested", "popup")]
+        await _shut_down(d)
+        return d
+
+    d = asyncio.run(run())
+
+    assert sorted(d.cdp.closed) == ["created-1", "created-2", "nested", "popup"]
+
+
+def test_shutdown_closes_a_popup_whose_opener_closed_first(quiet_serve):
+    """Chrome drops openerId with the opener; the recorded one still counts."""
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _AttachCDP([_page("orphan")])
+        d.opened_targets.add("closed-tab")
+        d._record_openers([_page("orphan", "closed-tab")])
+        await _shut_down(d)
+        return d
+
+    assert asyncio.run(run()).cdp.closed == ["orphan"]
+
+
+def test_kept_tab_and_its_popups_survive_shutdown(quiet_serve):
+    """keep_tab covers the attached tab by default, and only its own branch."""
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _AttachCDP([
+            _page("first"), _page("first-popup", "first"),
+            _page("second"), _page("kept-popup", "second"), _page("other-popup", "second"),
+        ])
+        d.opened_targets |= {"first", "second"}
+        d.target_id = "first"
+        assert await d.handle({"meta": "keep_tab", "target_id": None}) == {"target_id": "first"}
+        assert await d.handle({"meta": "keep_tab", "target_id": "kept-popup"}) == {"target_id": "kept-popup"}
+        await _shut_down(d)
+        return d
+
+    assert sorted(asyncio.run(run()).cdp.closed) == ["other-popup", "second"]
+
+
+def test_later_daemon_leaves_a_kept_tab_open(monkeypatch, quiet_serve):
+    """A kept tab belongs to no later run, even one that attaches to it."""
+    monkeypatch.setattr(daemon, "NAME", "worker-a")
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+
+    async def run():
+        browser = _AttachCDP()
+        first = daemon.Daemon()
+        first.cdp = browser
+        await first.attach_first_page()
+        await first.handle({"meta": "keep_tab"})
+        await _shut_down(first)
+        assert browser.closed == []
+
+        later = daemon.Daemon()
+        later.cdp = browser
+        await later.attach_first_page()
+        await later.handle({"meta": "set_session", "session_id": "s", "target_id": "created-1"})
+        await _shut_down(later)
+        return browser
+
+    assert asyncio.run(run()).closed == ["created-2"]
+
+
+def test_close_tab_closes_a_kept_tab(monkeypatch):
+    """The mark only binds the harness; an explicit close still works."""
+    from browser_harness import helpers
+
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP([_page("tab")])
+    d.opened_targets.add("tab")
+    monkeypatch.setattr(helpers, "_send", lambda req, **_kwargs: asyncio.run(d.handle(req)))
+
+    assert helpers.keep_tab({"targetId": "tab"}) == "tab"
+    helpers.close_tab("tab")
+
+    assert d.kept_targets == {"tab"}
+    assert d.cdp.closed == ["tab"]
+
+
+def test_keep_tab_reports_an_unknown_tab():
+    """A mistyped ID must not look like a kept tab."""
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP(fail_method="Target.getTargetInfo")
+
+    response = asyncio.run(d.handle({"meta": "keep_tab", "target_id": "typo"}))
+
+    assert "typo" in response["error"]
+    assert d.kept_targets == set()
+
+
+@pytest.mark.parametrize("target", ["", {}, {"url": "https://example.com/"}])
+def test_keep_tab_rejects_a_target_without_an_id(monkeypatch, target):
+    """It must not fall back to keeping the attached tab."""
+    from browser_harness import helpers
+
+    monkeypatch.setattr(helpers, "_send", lambda *_args, **_kwargs: pytest.fail("sent"))
+
+    with pytest.raises(ValueError, match="no target id"):
+        helpers.keep_tab(target)
+
+
+def test_keep_tab_fails_in_a_cloud_browser(monkeypatch):
+    """The whole browser stops with the daemon, so a success would be false."""
+    monkeypatch.setattr(daemon, "REMOTE_ID", "remote-browser-id")
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP([_page("tab")])
+    d.target_id = "tab"
+
+    response = asyncio.run(d.handle({"meta": "keep_tab"}))
+
+    assert "cloud browser" in response["error"]
+    assert d.kept_targets == set()
+
+
+def test_one_failed_close_does_not_stop_the_rest(quiet_serve):
+    class _FailOneCloseCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.closeTarget" and params["targetId"] == "a":
+                raise RuntimeError("simulated close failure")
+            return await super().send_raw(method, params, session_id)
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _FailOneCloseCDP([_page("a"), _page("b"), _page("c")])
+        d.opened_targets |= {"a", "b", "c"}
+        await _shut_down(d)
+        return d
+
+    assert sorted(asyncio.run(run()).cdp.closed) == ["b", "c"]
+    assert any("simulated close failure" in message for message in quiet_serve)
+
+
+def test_keep_tab_rejects_a_target_that_is_not_a_page():
+    """Such as a hidden target, which Chrome ends with the session that made it."""
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP([{**_page("hidden"), "type": "other"}])
+    d.opened_targets.add("hidden")
+
+    response = asyncio.run(d.handle({"meta": "keep_tab", "target_id": "hidden"}))
+
+    assert "not a page target" in response["error"]
+    assert d.kept_targets == set()
+
+
+def test_keep_tab_fails_for_a_tab_the_daemon_did_not_open():
+    """Another daemon may have opened it and would still close it."""
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP([_page("foreign"), _page("foreign-popup", "foreign")])
+    d.target_id = "foreign"
+
+    responses = [asyncio.run(d.handle({"meta": "keep_tab", "target_id": t})) for t in (None, "foreign-popup")]
+
+    assert all("did not open this tab" in response["error"] for response in responses)
+    assert d.kept_targets == set()
+
+
+def test_keep_tab_fails_in_a_context_made_over_cdp():
+    """Whichever daemon made it: Chrome can end the context with that daemon."""
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP([{**_page("tab"), "browserContextId": "disposable"}])
+    d.cdp.contexts = ["disposable"]
+    d.opened_targets.add("tab")
+
+    response = asyncio.run(d.handle({"meta": "keep_tab", "target_id": "tab"}))
+
+    assert "browser context" in response["error"]
+    assert d.kept_targets == set()
+
+
+@pytest.mark.parametrize("remote_id", [None, "remote-browser-id"])
+def test_create_target_rejects_for_tab_except_in_a_cloud_browser(monkeypatch, remote_id):
+    """Only a local shutdown has to trace the tab's pop-ups."""
+    monkeypatch.setattr(daemon, "REMOTE_ID", remote_id)
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP()
+
+    response = asyncio.run(d.handle({"method": "Target.createTarget", "params": {"forTab": True}}))
+
+    if remote_id:
+        assert response == {"result": {"targetId": "created-1"}}
+    else:
+        assert "forTab" in response["error"]
+        assert d.cdp.calls == []
+
+
+def test_shutdown_closes_a_tab_created_during_the_last_listing(quiet_serve):
+    class _CreateDuringListingCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            result = await super().send_raw(method, params, session_id)
+            if method == "Target.getTargets" and not self.created:
+                snapshot = {"targetInfos": list(self.targets)}
+                await self.daemon._create_tab({"url": "about:blank"})
+                return snapshot
+            return result
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _CreateDuringListingCDP()
+        d.cdp.daemon = d
+        d.opened_targets.add("already-gone")
+        await _shut_down(d)
+        return d
+
+    assert asyncio.run(run()).cdp.closed == ["created-1"]
+
+
+def test_shutdown_closes_a_popup_opened_while_it_closes_tabs(quiet_serve):
+    class _LatePopupCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.closeTarget" and params["targetId"] == "opener":
+                self.targets.append(_page("late", "opener"))
+            return await super().send_raw(method, params, session_id)
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _LatePopupCDP([_page("opener")])
+        d.opened_targets.add("opener")
+        await _shut_down(d)
+        return d
+
+    assert asyncio.run(run()).cdp.closed == ["opener", "late"]
+
+
+def test_shutdown_closes_a_tab_still_being_created(quiet_serve):
+    """A caller cancelled mid-creation must not leave an untracked tab behind."""
+    class _SlowCreateCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.createTarget":
+                self.create_started.set()
+                await self.release_create.wait()
+            return await super().send_raw(method, params, session_id)
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _SlowCreateCDP()
+        d.cdp.create_started, d.cdp.release_create = asyncio.Event(), asyncio.Event()
+        request = asyncio.create_task(d.handle({"method": "Target.createTarget", "params": {}}))
+        await d.cdp.create_started.wait()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        closing = asyncio.create_task(_shut_down(d))
+        d.cdp.release_create.set()
+        await closing
+        return d
+
+    assert asyncio.run(run()).cdp.closed == ["created-1"]
+
+
+def test_request_in_a_closing_tab_fails_without_replay(monkeypatch):
+    """Chrome never answers it; hanging would block the idle shutdown, and a
+    replay could repeat a click on another tab."""
+    class _SilentCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            self.calls.append((method, params, session_id))
+            self.sent.set()
+            await asyncio.Event().wait()
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _SilentCDP()
+        d.cdp.sent = asyncio.Event()
+        d.session = "closing"
+        request = asyncio.create_task(d.handle({"method": "Input.dispatchMouseEvent"}))
+        await d.cdp.sent.wait()
+        d._record_event("Target.detachedFromTarget", {"sessionId": "other"})
+        d._record_event("Target.detachedFromTarget", {"sessionId": "closing"})
+        return d, await asyncio.wait_for(request, timeout=2)
+
+    d, response = asyncio.run(run())
+
+    assert "before Input.dispatchMouseEvent was answered" in response["error"]
+    assert d.cdp.calls == [("Input.dispatchMouseEvent", {}, "closing")]
+
+
+def test_opener_events_stay_out_of_the_client_event_buffer(monkeypatch):
+    """Discovery runs on its own session and never reaches drain_events()."""
+    class _Client(_AttachCDP):
+        def __init__(self, _url):
+            super().__init__([_page("user-tab")])
+            self._event_registry = type("Registry", (), {})()
+            self._event_registry.handle_event = self._unhandled
+
+        async def _unhandled(self, *_args):
+            return False
+
+        async def start(self):
+            pass
+
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.attachToBrowserTarget":
+                return {"sessionId": "browser-session"}
+            return await super().send_raw(method, params, session_id)
+
+    monkeypatch.setattr(daemon, "NAME", "default")
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    monkeypatch.setattr(daemon, "BROWSER_KIND", "cdp")
+    monkeypatch.setattr(daemon, "CDPClient", _Client)
+    monkeypatch.setattr(daemon, "get_ws_url", lambda: "ws://127.0.0.1/devtools")
     monkeypatch.setattr(daemon, "log", lambda _message: None)
 
-    asyncio.run(daemon.main())
+    async def run():
+        d = daemon.Daemon()
+        await d.start()
+        emit = d.cdp._event_registry.handle_event
+        await emit("Target.targetCreated", {"targetInfo": _page("popup", "user-tab")}, "browser-session")
+        await emit("Target.targetCreated", {"targetInfo": _page("client-seen")}, None)
+        return d
 
-    assert d.cdp.closed == ["daemon-tab"]
-    assert d.dedicated_target_id is None
-    assert d.target_id == "user-selected-tab"
+    d = asyncio.run(run())
+
+    assert ("Target.setDiscoverTargets", {"discover": True}, "browser-session") in d.cdp.calls
+    assert d.openers == {"popup": "user-tab"}
+    assert [e["params"]["targetInfo"]["targetId"] for e in d.events] == ["client-seen"]
 
 
 def test_delayed_stale_request_follows_recovery_during_domain_enable(monkeypatch):
@@ -911,20 +1240,20 @@ def _setup_serve_ipc(monkeypatch, tmp_path, name="idle-test"):
 
 
 def test_serve_exits_on_idle_timeout_and_cleans_up(monkeypatch, serve_runtime_dir):
-    """An idle daemon shuts down cleanly, closes its dedicated tab, and removes its socket."""
+    """An idle daemon shuts down cleanly, closes its opened tab, and removes its socket."""
     name = _setup_serve_ipc(monkeypatch, serve_runtime_dir, "idle-exit")
 
     async def run():
         d = _fresh_daemon()
         d.stop = asyncio.Event()
-        d.dedicated_target_id = "dedicated-tab-1"
+        d.opened_targets.add("opened-tab-1")
         await asyncio.wait_for(daemon.serve(d, idle_timeout=0.06), timeout=2.0)
         return d
 
     d = asyncio.run(run())
     assert d.stop.is_set()
     assert d._shutting_down
-    assert ("Target.closeTarget", {"targetId": "dedicated-tab-1"}, None) in d.cdp.calls
+    assert ("Target.closeTarget", {"targetId": "opened-tab-1"}, None) in d.cdp.calls
     assert d.dedicated_target_id is None
     endpoint = daemon.ipc.port_path(name) if daemon.ipc.IS_WINDOWS else daemon.ipc._sock_path(name)
     assert not endpoint.exists()
