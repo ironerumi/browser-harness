@@ -723,12 +723,15 @@ class Daemon:
                 break
         if not self._claimed_tabs:
             return
-        release = set() if listed is None else self._claimed_tabs.difference(listed)
-        if self._claimed_tabs == release | self._refused_tabs:
-            # No close is still open, so no pop-up of a refused tab can vanish
-            # after a keep_tab() on that tab.
-            release |= self._refused_tabs
-        for target_id in release:
+        # A close without an answer may still land. Its tab stays claimed, and so do
+        # the tabs above it: keeping one of those would promise to protect it.
+        held = set()
+        for target_id in self._claimed_tabs - self._refused_tabs:
+            if listed is None or target_id in listed:
+                while target_id in self._claimed_tabs:
+                    held.add(target_id)
+                    target_id = self.openers.get(target_id)
+        for target_id in self._claimed_tabs - held:
             release_claim(target_id)
 
     async def _enable_default_domains(self, session_id):

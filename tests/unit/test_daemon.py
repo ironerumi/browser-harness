@@ -961,7 +961,7 @@ def test_refused_opener_stays_claimed_while_a_popup_close_is_unanswered(
     class _RefuseAndHangCDP(_AttachCDP):
         async def send_raw(self, method, params=None, session_id=None):
             if method == "Target.closeTarget":
-                if params["targetId"] == "opener":
+                if params["targetId"] != "popup":
                     raise RuntimeError("refused")
                 await asyncio.Event().wait()
             return await super().send_raw(method, params, session_id)
@@ -970,12 +970,17 @@ def test_refused_opener_stays_claimed_while_a_popup_close_is_unanswered(
 
     async def run():
         d, keeper = daemon.Daemon(), daemon.Daemon()
-        d.cdp = keeper.cdp = _RefuseAndHangCDP([_page("opener"), _page("popup", "opener")])
-        d.opened_targets.add("opener")
+        d.cdp = keeper.cdp = _RefuseAndHangCDP([
+            _page("opener"), _page("popup", "opener"), _page("unrelated"),
+        ])
+        d.opened_targets |= {"opener", "unrelated"}
         await _shut_down(d)
-        return await keeper.handle({"meta": "keep_tab", "target_id": "opener"})
+        return [await keeper.handle({"meta": "keep_tab", "target_id": t}) for t in ("opener", "unrelated")]
 
-    assert "being closed" in asyncio.run(run())["error"]
+    opener, unrelated = asyncio.run(run())
+
+    assert "being closed" in opener["error"]
+    assert unrelated == {"target_id": "unrelated"}
 
 
 @pytest.mark.parametrize("remote_id", [None, "remote-browser-id"])
