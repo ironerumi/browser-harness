@@ -127,10 +127,7 @@ TOGGLE_BOOT_GRACE = 12
 # Cancellation should make an in-flight CDP call finish immediately. Keep the
 # drain bounded anyway so shutdown fails closed if a client ignores cancellation.
 RECOVERY_CANCEL_DRAIN_TIMEOUT = 2
-# Limits for closing the opened tabs on shutdown: the wait for tabs still being
-# created, then listing and closing. With RECOVERY_CANCEL_DRAIN_TIMEOUT they stay
-# under the 15s restart_daemon() waits before it sends SIGTERM.
-CREATE_TABS_DRAIN_TIMEOUT = 8
+# Limit for listing, and for closing, tabs on shutdown.
 CLOSE_TABS_STEP_TIMEOUT = 2
 # Exit cleanly after this many seconds with no IPC activity so per-task named
 # daemons do not accumulate forever. Matches automation-browser's 20m idle window.
@@ -434,12 +431,45 @@ def harness_opened_inspect():
         return False
 
 
-def is_kept_tab(target_id):
-    """True when keep_tab() marked the tab, through this daemon or another"""
+def mark_kept(target_id):
+    """Mark a tab as kept. False when a daemon is already closing it."""
+    marker = paths.kept_tab_marker(target_id)
+    paths.ensure_private_dir(marker.parent)
     try:
-        return paths.kept_tab_marker(target_id).exists()
-    except OSError:
+        marker.touch(exist_ok=False)
+    except FileExistsError:
+        return marker.is_file()
+    return True
+
+
+def claim_for_closing(target_id):
+    """Claim a tab, so keep_tab() can no longer mark it. False when it is kept."""
+    try:
+        marker = paths.kept_tab_marker(target_id)
+        try:
+            paths.ensure_private_dir(marker.parent)
+            marker.mkdir()
+            return True
+        except FileExistsError:
+            # Only the daemon that opened a tab claims it, so a directory here is
+            # left from a shutdown that was killed.
+            return marker.is_dir()
+        except OSError:
+            marker.stat()
+            return False
+    except FileNotFoundError:
+        return True  # the directory is read-only and holds no mark for this tab
+    except OSError as e:
+        # Someone may have kept it for the work it holds.
+        log(f"left tab {target_id} open, cannot tell whether it is kept: {e!r}")
         return False
+
+
+def release_claim(target_id):
+    try:
+        paths.kept_tab_marker(target_id).rmdir()
+    except OSError:
+        pass
 
 
 def is_reusable_new_tab_page(t):
@@ -474,6 +504,7 @@ class Daemon:
         self.opened_targets = set()  # tabs created through this daemon
         self.openers = {}  # pop-up target ID -> ID of the tab that opened it
         self._creating_tabs = set()
+        self._claimed_tabs = set()  # tabs this shutdown is closing
         self._discovery_session = None
         self._detached = {}  # session ID -> future resolved when it detaches
         self._session_state_lock = asyncio.Lock()
@@ -615,48 +646,71 @@ class Daemon:
             if t.get("openerId"):
                 self.openers.setdefault(t["targetId"], t["openerId"])
 
-    def _should_close(self, target_id):
-        """True for an opened tab, or a pop-up descending from one, unless it or
-        a tab on the way there is kept."""
-        seen = set()
-        while target_id and target_id not in seen:
-            if is_kept_tab(target_id):
-                return False
-            if target_id in self.opened_targets:
-                return True
-            seen.add(target_id)
-            target_id = self.openers.get(target_id)
-        return False
+    def _claim_tab(self, target_id):
+        """Claim an opened tab, or a pop-up descending from one, for closing.
 
-    async def close_opened_tabs(self):
-        """Close every tab this daemon opened and their pop-ups, except kept ones."""
-        if self._creating_tabs:
-            _done, pending = await asyncio.wait(
-                set(self._creating_tabs), timeout=CREATE_TABS_DRAIN_TIMEOUT
-            )
-            if pending:
-                log(f"{len(pending)} tab(s) still being created on shutdown may stay open")
-        if not self.opened_targets:
-            return
+        Claims from the opened tab down to the pop-up, so a keep_tab() on any
+        tab of that line either protects all below it or reports a failure."""
+        if target_id in self._claimed_tabs:
+            return True
+        if target_id not in self.opened_targets:
+            opener = self.openers.get(target_id)
+            if opener is None or not self._claim_tab(opener):
+                return False
+        if not claim_for_closing(target_id):
+            return False
+        self._claimed_tabs.add(target_id)
+        return True
+
+    async def _list_tabs(self):
+        """IDs of the open tabs, or None when Chrome does not answer."""
         try:
             targets = (await asyncio.wait_for(
                 self.cdp.send_raw("Target.getTargets"), timeout=CLOSE_TABS_STEP_TIMEOUT
             ))["targetInfos"]
-            self._record_openers(targets)
-            candidates = [t["targetId"] for t in targets if t["type"] == "page"]
         except Exception as e:
-            log(f"list tabs on shutdown: {e}")
-            candidates = [*self.opened_targets, *self.openers]
+            log(f"list tabs on shutdown: {e!r}")
+            return None
+        self._record_openers(targets)
+        return [t["targetId"] for t in targets if t["type"] == "page"]
 
-        async def close(target_id):
-            try:
-                await asyncio.wait_for(
-                    self.cdp.send_raw("Target.closeTarget", {"targetId": target_id}),
-                    timeout=CLOSE_TABS_STEP_TIMEOUT,
-                )
-            except Exception as e:
-                log(f"close tab {target_id} on shutdown: {e!r}")
-        await asyncio.gather(*(close(t) for t in candidates if self._should_close(t)))
+    async def _close_claimed_tab(self, target_id):
+        try:
+            await asyncio.wait_for(
+                self.cdp.send_raw("Target.closeTarget", {"targetId": target_id}),
+                timeout=CLOSE_TABS_STEP_TIMEOUT,
+            )
+        except Exception as e:
+            log(f"close tab {target_id} on shutdown: {e!r}")
+            self._claimed_tabs.discard(target_id)
+            release_claim(target_id)
+
+    async def close_opened_tabs(self):
+        """Close every tab this daemon opened and their pop-ups, except kept ones.
+
+        Repeats until a listing shows nothing new, since a page can open a pop-up
+        while the tabs close. The wait for tabs still being created has no limit
+        of its own: it ends with Chrome's answer, a lost connection, or the
+        SIGTERM restart_daemon() sends after 15s."""
+        loop = asyncio.get_running_loop()
+        tried = set()
+        gone_by = 0
+        while self.opened_targets or self._creating_tabs:
+            listed = await self._list_tabs() if self.opened_targets else []
+            candidates = [*self.opened_targets, *self.openers] if listed is None else listed
+            fresh = [t for t in candidates if t not in tried and self._claim_tab(t)]
+            if fresh:
+                tried.update(fresh)
+                await asyncio.gather(*(self._close_claimed_tab(t) for t in fresh))
+                gone_by = loop.time() + CLOSE_TABS_STEP_TIMEOUT
+            elif self._creating_tabs:
+                await asyncio.wait(set(self._creating_tabs), return_when=asyncio.FIRST_COMPLETED)
+            elif self._claimed_tabs.intersection(listed or []) and loop.time() < gone_by:
+                await asyncio.sleep(0.05)  # Chrome confirms a close before the tab is gone
+            else:
+                break
+        for target_id in self._claimed_tabs:
+            release_claim(target_id)
 
     async def _enable_default_domains(self, session_id):
         """Enable Page/DOM/Runtime/Network on a CDP session.
@@ -865,12 +919,11 @@ class Daemon:
             if not target_id:
                 return {"error": "not_attached"}
             # Check that the tab exists before marking it, so a mistyped ID leaves no
-            # mark, and again after: another daemon may have been closing it.
+            # mark, and again after: another daemon may just have closed it.
             try:
                 await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id})
-                marker = paths.kept_tab_marker(target_id)
-                paths.ensure_private_dir(marker.parent)
-                marker.touch()
+                if not mark_kept(target_id):
+                    return {"error": f"keep_tab {target_id}: the tab is being closed"}
                 await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id})
             except Exception as e:
                 return {"error": f"keep_tab {target_id}: {e}"}

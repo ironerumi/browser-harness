@@ -446,6 +446,7 @@ class _AttachCDP(_FakeCDP):
             return {"sessionId": f"session-for-{params['targetId']}"}
         if method == "Target.closeTarget":
             self.closed.append(params["targetId"])
+            self.targets = [t for t in self.targets if t["targetId"] != params["targetId"]]
         return {}
 
 
@@ -846,13 +847,14 @@ def test_one_failed_close_does_not_stop_the_rest(quiet_serve):
     assert any("simulated close failure" in message for message in quiet_serve)
 
 
-def test_unusable_config_dir_does_not_stop_the_closing(monkeypatch, quiet_serve):
-    """Without a readable mark directory nothing can be marked as kept."""
-    def unusable():
-        raise PermissionError("read-only")
+posix_permissions = pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="needs enforced file permissions"
+)
 
-    monkeypatch.setattr(daemon.paths, "config_dir", unusable)
 
+@posix_permissions
+def test_read_only_config_dir_does_not_stop_the_closing(quiet_serve, tmp_path):
+    """No mark can exist there, and a keep that cannot be recorded must say so."""
     async def run():
         d = daemon.Daemon()
         d.cdp = _AttachCDP([_page("a")])
@@ -861,10 +863,88 @@ def test_unusable_config_dir_does_not_stop_the_closing(monkeypatch, quiet_serve)
         await _shut_down(d)
         return d, kept
 
-    d, kept = asyncio.run(run())
+    tmp_path.chmod(0o500)
+    try:
+        d, kept = asyncio.run(run())
+    finally:
+        tmp_path.chmod(0o700)
 
-    assert "read-only" in kept["error"]
+    assert "error" in kept
     assert d.cdp.closed == ["a"]
+
+
+@posix_permissions
+def test_unreadable_mark_leaves_the_tab_open(quiet_serve, kept_tabs):
+    """Not knowing is not the same as not kept: the tab may hold kept work."""
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _AttachCDP([_page("a")])
+        d.opened_targets.add("a")
+        assert await d.handle({"meta": "keep_tab", "target_id": "a"}) == {"target_id": "a"}
+        kept_tabs.chmod(0)
+        await _shut_down(d)
+        return d
+
+    try:
+        d = asyncio.run(run())
+    finally:
+        kept_tabs.chmod(0o700)
+
+    assert d.cdp.closed == []
+    assert any("cannot tell whether it is kept" in message for message in quiet_serve)
+
+
+def test_keep_tab_fails_once_a_daemon_is_closing_the_tab(quiet_serve, kept_tabs):
+    """Exactly one of keep and close wins; a pop-up's line is claimed whole."""
+    class _KeepDuringCloseCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.closeTarget" and params["targetId"] == "popup":
+                self.answer = await self.keeper.handle({"meta": "keep_tab", "target_id": "opener"})
+            return await super().send_raw(method, params, session_id)
+
+    async def run():
+        d, keeper = daemon.Daemon(), daemon.Daemon()
+        d.cdp = _KeepDuringCloseCDP([_page("popup", "opener"), _page("opener")])
+        d.cdp.keeper, keeper.cdp = keeper, d.cdp
+        d.opened_targets.add("opener")
+        await _shut_down(d)
+        return d
+
+    d = asyncio.run(run())
+
+    assert "being closed" in d.cdp.answer["error"]
+    assert sorted(d.cdp.closed) == ["opener", "popup"]
+    assert list(kept_tabs.iterdir()) == []
+
+
+def test_leftover_claim_does_not_block_the_closing(quiet_serve, kept_tabs):
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _AttachCDP([_page("a")])
+        d.opened_targets.add("a")
+        (kept_tabs / "a").mkdir(parents=True)
+        await _shut_down(d)
+        return d
+
+    assert asyncio.run(run()).cdp.closed == ["a"]
+    assert list(kept_tabs.iterdir()) == []
+
+
+def test_shutdown_closes_a_popup_opened_while_it_closes_tabs(quiet_serve):
+    class _LatePopupCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.closeTarget" and params["targetId"] == "opener":
+                self.targets.append(_page("late", "opener"))
+            return await super().send_raw(method, params, session_id)
+
+    async def run():
+        d = daemon.Daemon()
+        d.cdp = _LatePopupCDP([_page("opener")])
+        d.opened_targets.add("opener")
+        await _shut_down(d)
+        return d
+
+    assert asyncio.run(run()).cdp.closed == ["opener", "late"]
 
 
 def test_shutdown_closes_a_tab_still_being_created(quiet_serve):
@@ -1183,7 +1263,7 @@ def _setup_serve_ipc(monkeypatch, tmp_path, name="idle-test"):
     return name
 
 
-def test_serve_exits_on_idle_timeout_and_cleans_up(monkeypatch, serve_runtime_dir):
+def test_serve_exits_on_idle_timeout_and_cleans_up(monkeypatch, serve_runtime_dir, kept_tabs):
     """An idle daemon shuts down cleanly, closes its opened tab, and removes its socket."""
     name = _setup_serve_ipc(monkeypatch, serve_runtime_dir, "idle-exit")
 

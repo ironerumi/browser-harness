@@ -183,6 +183,8 @@ PY
 
 When the task is done and a cloud browser is still running, ask directly: "Should I close this browser now?" If yes, run `stop_remote_daemon(name)`. Remote daemons bill until they stop or time out.
 
+`keep_tab()` fails on a cloud browser, which stops with its daemon: save its work elsewhere before you stop it.
+
 Do not start a remote daemon and then keep using the default daemon. Use the same name for `BU_NAME`.
 
 Cloud browsers ignore viewport and device emulation (`Emulation.setDeviceMetricsOverride`, touch, window bounds) unless started with `start_remote_daemon(name, allowResizing=True)`.
