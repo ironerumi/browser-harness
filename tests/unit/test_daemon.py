@@ -930,6 +930,24 @@ def test_keep_tab_rejects_a_target_that_is_not_a_page(kept_tabs):
     assert not kept_tabs.exists()
 
 
+def test_keep_tab_fails_for_a_tab_chrome_ends_with_the_daemon(kept_tabs):
+    """Through any daemon: neither target outlives the session that made it."""
+    class _ContextCDP(_AttachCDP):
+        async def send_raw(self, method, params=None, session_id=None):
+            if method == "Target.createBrowserContext":
+                return {"browserContextId": "disposable"}
+            return await super().send_raw(method, params, session_id)
+
+    async def run():
+        d, keeper = daemon.Daemon(), daemon.Daemon()
+        d.cdp = keeper.cdp = _ContextCDP([{**_page("in-context"), "browserContextId": "disposable"}])
+        await d.handle({"method": "Target.createBrowserContext", "params": {"disposeOnDetach": True}})
+        await d.handle({"method": "Target.createTarget", "params": {"hidden": True}})
+        return [await keeper.handle({"meta": "keep_tab", "target_id": t}) for t in ("in-context", "created-1")]
+
+    assert all("ends with its daemon" in answer["error"] for answer in asyncio.run(run()))
+
+
 def test_refused_opener_stays_claimed_until_its_popups_close(quiet_serve, kept_tabs):
     class _RefuseOpenerCDP(_AttachCDP):
         async def send_raw(self, method, params=None, session_id=None):

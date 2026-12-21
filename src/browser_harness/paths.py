@@ -36,7 +36,8 @@ def inspect_marker() -> Path:
 
 def kept_tab_marker(target_id: str) -> Path:
     """Shared by every daemon: a file while the tab is kept, a directory while
-    a daemon is closing it. Creating either is atomic, so only one can win."""
+    it cannot be, since a daemon is closing it or Chrome ends it with its daemon.
+    Creating either is atomic, so only one can win."""
     return config_dir() / "kept-tabs" / target_id
 
 
