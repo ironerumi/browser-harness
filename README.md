@@ -68,7 +68,8 @@ the idle watchdog. Idle exit uses normal shutdown cleanup: closing every tab the
 daemon opened and the pop-ups those tabs opened, removing the IPC endpoint and PID
 file, and stopping remote cloud browsers. `browser-harness --reload` runs the same
 cleanup at once. Tabs the daemon only attached to stay open, and so does a tab
-marked with `keep_tab()`, with its pop-ups, until someone closes it.
+marked with `keep_tab()`, with its pop-ups, until someone closes it. A cloud
+browser stops with its daemon, so `keep_tab()` fails there.
 
 Ordinary CLI calls auto-start a daemon again as needed;
 `BH_REQUIRE_EXISTING_DAEMON=1` instead fails if it has exited.

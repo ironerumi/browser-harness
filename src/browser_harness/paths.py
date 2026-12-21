@@ -34,6 +34,11 @@ def inspect_marker() -> Path:
     return config_dir() / "inspect-opened"
 
 
+def kept_tab_marker(target_id: str) -> Path:
+    """Marker of a tab kept with keep_tab(), shared by every daemon"""
+    return ensure_private_dir(config_dir() / "kept-tabs") / target_id
+
+
 def runtime_dir() -> Path:
     raw = os.environ.get("BH_RUNTIME_DIR")
     return ensure_private_dir(Path(raw).expanduser().resolve() if raw else home_dir() / "runtime")

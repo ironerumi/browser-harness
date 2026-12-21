@@ -671,13 +671,20 @@ async def _shut_down(d):
 
 
 @pytest.fixture
-def quiet_serve(monkeypatch):
+def kept_tabs(monkeypatch, tmp_path):
+    """Keep marks in a directory of this test's own."""
+    monkeypatch.setenv("BH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(daemon, "REMOTE_ID", None)
+    return tmp_path / "kept-tabs"
+
+
+@pytest.fixture
+def quiet_serve(monkeypatch, kept_tabs):
     """Stub serve()'s IPC endpoint; returns the messages it logs."""
     async def wait_forever(*_args):
         await asyncio.Event().wait()
 
     messages = []
-    monkeypatch.setattr(daemon, "REMOTE_ID", None)
     monkeypatch.setattr(daemon.ipc, "serve", wait_forever)
     monkeypatch.setattr(daemon.ipc, "sock_addr", lambda _name: "test-socket")
     monkeypatch.setattr(daemon.ipc, "cleanup_endpoint", lambda _name: None)
@@ -757,7 +764,21 @@ def test_later_daemon_leaves_a_kept_tab_open(monkeypatch, quiet_serve):
     assert asyncio.run(run()).closed == ["created-2"]
 
 
-def test_close_tab_closes_a_kept_tab(monkeypatch):
+def test_tab_kept_through_another_daemon_stays_open(quiet_serve):
+    """The mark binds the daemon that opened the tab, not only the one told."""
+    async def run():
+        browser = _AttachCDP([_page("shared"), _page("other")])
+        opener, keeper = daemon.Daemon(), daemon.Daemon()
+        opener.cdp = keeper.cdp = browser
+        opener.opened_targets |= {"shared", "other"}
+        await keeper.handle({"meta": "keep_tab", "target_id": "shared"})
+        await _shut_down(opener)
+        return browser
+
+    assert asyncio.run(run()).closed == ["other"]
+
+
+def test_close_tab_closes_a_kept_tab(monkeypatch, kept_tabs):
     """The mark only binds the harness; an explicit close still works."""
     from browser_harness import helpers
 
@@ -768,11 +789,11 @@ def test_close_tab_closes_a_kept_tab(monkeypatch):
     assert helpers.keep_tab({"targetId": "tab"}) == "tab"
     helpers.close_tab("tab")
 
-    assert d.kept_targets == {"tab"}
+    assert (kept_tabs / "tab").exists()
     assert d.cdp.closed == ["tab"]
 
 
-def test_keep_tab_reports_an_unknown_tab():
+def test_keep_tab_reports_an_unknown_tab(kept_tabs):
     """A mistyped ID must not look like a kept tab."""
     d = daemon.Daemon()
     d.cdp = _AttachCDP(fail_method="Target.getTargetInfo")
@@ -780,7 +801,31 @@ def test_keep_tab_reports_an_unknown_tab():
     response = asyncio.run(d.handle({"meta": "keep_tab", "target_id": "typo"}))
 
     assert "typo" in response["error"]
-    assert d.kept_targets == set()
+    assert not (kept_tabs / "typo").exists()
+
+
+@pytest.mark.parametrize("target", ["", {}, {"url": "https://example.com/"}])
+def test_keep_tab_rejects_a_target_without_an_id(monkeypatch, target):
+    """It must not fall back to keeping the attached tab."""
+    from browser_harness import helpers
+
+    monkeypatch.setattr(helpers, "_send", lambda *_args, **_kwargs: pytest.fail("sent"))
+
+    with pytest.raises(ValueError, match="no target id"):
+        helpers.keep_tab(target)
+
+
+def test_keep_tab_fails_in_a_cloud_browser(monkeypatch, kept_tabs):
+    """The whole browser stops with the daemon, so a success would be false."""
+    monkeypatch.setattr(daemon, "REMOTE_ID", "remote-browser-id")
+    d = daemon.Daemon()
+    d.cdp = _AttachCDP([_page("tab")])
+    d.target_id = "tab"
+
+    response = asyncio.run(d.handle({"meta": "keep_tab"}))
+
+    assert "cloud browser" in response["error"]
+    assert not kept_tabs.exists()
 
 
 def test_one_failed_close_does_not_stop_the_rest(quiet_serve):

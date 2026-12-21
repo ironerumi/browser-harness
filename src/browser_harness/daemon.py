@@ -127,9 +127,11 @@ TOGGLE_BOOT_GRACE = 12
 # Cancellation should make an in-flight CDP call finish immediately. Keep the
 # drain bounded anyway so shutdown fails closed if a client ignores cancellation.
 RECOVERY_CANCEL_DRAIN_TIMEOUT = 2
-# Limit for each step of closing the opened tabs on shutdown. All steps together
-# stay well under the 15s restart_daemon() waits before it sends SIGTERM.
-CLOSE_TABS_STEP_TIMEOUT = 3
+# Limits for closing the opened tabs on shutdown: the wait for tabs still being
+# created, then listing and closing. With RECOVERY_CANCEL_DRAIN_TIMEOUT they stay
+# under the 15s restart_daemon() waits before it sends SIGTERM.
+CREATE_TABS_DRAIN_TIMEOUT = 8
+CLOSE_TABS_STEP_TIMEOUT = 2
 # Exit cleanly after this many seconds with no IPC activity so per-task named
 # daemons do not accumulate forever. Matches automation-browser's 20m idle window.
 DEFAULT_IDLE_TIMEOUT = 1200
@@ -462,7 +464,6 @@ class Daemon:
         self.dedicated_target_id = None
         self._dedicated_target_lock = asyncio.Lock()
         self.opened_targets = set()  # tabs created through this daemon
-        self.kept_targets = set()  # tabs marked with keep_tab()
         self.openers = {}  # pop-up target ID -> ID of the tab that opened it
         self._creating_tabs = set()
         self._discovery_session = None
@@ -611,7 +612,7 @@ class Daemon:
         a tab on the way there is kept."""
         seen = set()
         while target_id and target_id not in seen:
-            if target_id in self.kept_targets:
+            if paths.kept_tab_marker(target_id).exists():
                 return False
             if target_id in self.opened_targets:
                 return True
@@ -622,7 +623,11 @@ class Daemon:
     async def close_opened_tabs(self):
         """Close every tab this daemon opened and their pop-ups, except kept ones."""
         if self._creating_tabs:
-            await asyncio.wait(set(self._creating_tabs), timeout=CLOSE_TABS_STEP_TIMEOUT)
+            _done, pending = await asyncio.wait(
+                set(self._creating_tabs), timeout=CREATE_TABS_DRAIN_TIMEOUT
+            )
+            if pending:
+                log(f"{len(pending)} tab(s) still being created on shutdown may stay open")
         if not self.opened_targets:
             return
         try:
@@ -846,14 +851,16 @@ class Daemon:
                 }
             return {"target_id": self.target_id, "session_id": self.session, "page": page}
         if meta == "keep_tab":
+            if REMOTE_ID:
+                return {"error": "keep_tab: a cloud browser stops with its daemon, so its tabs cannot be kept"}
             target_id = req.get("target_id") or self.target_id
             if not target_id:
                 return {"error": "not_attached"}
             try:
                 await self.cdp.send_raw("Target.getTargetInfo", {"targetId": target_id})
+                paths.kept_tab_marker(target_id).touch()
             except Exception as e:
                 return {"error": f"keep_tab {target_id}: {e}"}
-            self.kept_targets.add(target_id)
             return {"target_id": target_id}
         if meta == "set_session":
             async with self._session_state_lock:
